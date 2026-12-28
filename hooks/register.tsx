@@ -108,9 +108,9 @@ const readRuns = async ($: EngineInterface, files: readonly SessionFile[], error
   const runs = new Map<string, Session[]>()
   for (const [task, all] of byTask) {
     const latest = all.sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_RUNS)
-    const read = await inBatches(latest, ({ file }) => readSession($, file))
-    unreadable += read.filter(answer => answer.status === 'rejected').length
-    runs.set(task, read.flatMap(answer => (answer.status === 'fulfilled' ? [answer.value] : [])))
+    const answers = await inBatches(latest, async one => readSession($, one.file))
+    unreadable += answers.filter(answer => answer.status === 'rejected').length
+    runs.set(task, answers.flatMap(answer => (answer.status === 'fulfilled' ? [answer.value] : [])))
   }
   if (unreadable > 0) errors.push(`sessions-unreadable: ${unreadable}`)
   return runs
