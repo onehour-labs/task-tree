@@ -1,0 +1,9 @@
+{
+  "name": "task-tree",
+  "version": "0.1.0",
+  "description": "See your local and cloud scheduled tasks as a tree, sorted into folders",
+  "author": { "name": "One Hour Labs" },
+  "homepage": "https://github.com/onehour-labs/task-tree",
+  "repository": "https://github.com/onehour-labs/task-tree",
+  "types": "./types/index.d.ts"
+}

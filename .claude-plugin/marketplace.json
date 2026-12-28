@@ -1,0 +1,12 @@
+{
+  "name": "onehour-labs",
+  "description": "Mods for the Claude desktop app by One Hour Labs",
+  "owner": { "name": "One Hour Labs" },
+  "plugins": [
+    {
+      "name": "task-tree",
+      "source": "./",
+      "description": "See your local and cloud scheduled tasks as a tree, sorted into folders"
+    }
+  ]
+}

@@ -1,0 +1,410 @@
+import { describe, expect, mock, test } from 'claude-code/testing'
+
+import type { Layout, Run, Task } from '../types'
+import { parsePage, toTask, zoneOffset } from './cloud'
+import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
+import { taskIcon } from './icon'
+import { runLink, taskLink } from './links'
+import { mergeRuns, parseLog } from './log'
+import { WIDE_FROM, layMap, shortTitle } from './map'
+import type { Area } from './map'
+import { UNSORTED, buildTree, describeCron, folderOf, formatDate, nextRun, occurrence, prune, relative, splitCron, statusOf } from './model'
+
+const NOW = Date.UTC(2026, 11, 28, 11, 30) // lundi, 15 h 30 à Maurice
+const HOUR = 3_600_000
+
+const task = (patch: Partial<Task> = {}): Task => ({
+  key: 'local:a', origin: 'local', title: 'Alpha', cron: '0 9 * * *', offsetMinutes: 240, isEnabled: true, isReminder: false,
+  createdAt: Date.UTC(2026, 0, 1), lastRunAt: Date.UTC(2026, 11, 28, 5, 3), nextRunAt: null, runs: [], isPersistent: false,
+  isRunning: false, summary: '', source: '~/work/alpha', ...patch,
+})
+const layout: Layout = {
+  folders: [
+    { id: 'work', label: 'Travail', parent: null, color: '#2f8fd8' },
+    { id: 'alpha', label: 'Alpha & Co', parent: 'work' },
+  ],
+  assignments: { 'local:pinned': 'alpha', 'local:ghost': 'gone' },
+  sources: { '~/work': 'work', '~/work/alpha': 'alpha' },
+}
+
+describe('cron', () => {
+  test('finds the previous and next runs in the zone of the task', () => {
+    expect(occurrence('0 9 * * *', 240, NOW, -1)).toBe(Date.UTC(2026, 11, 28, 5))
+    expect(occurrence('0 9 * * *', 240, NOW, 1)).toBe(Date.UTC(2026, 11, 29, 5))
+    expect(occurrence('0 8 1 * *', 240, NOW, 1)).toBe(Date.UTC(2027, 0, 1, 4))
+    expect(occurrence('0 7 * * 1-5', 240, Date.UTC(2026, 11, 27, 12), -1)).toBe(Date.UTC(2026, 11, 25, 3))
+    expect(occurrence('0 7 * * 7', 0, NOW, -1)).toBe(Date.UTC(2026, 11, 27, 7))
+  })
+  test('refuses what it cannot read', () => {
+    expect(occurrence('every day', 0, NOW, 1)).toBe(null)
+    expect(occurrence('99 9 * * *', 0, NOW, 1)).toBe(null)
+    expect(describeCron('99 9 * * *', CATALOGS.fr)).toBe('99 9 * * *')
+  })
+  test('says the repetition in French', () => {
+    expect(splitCron('CRON_TZ=Indian/Mauritius 8 9 * * 2,5')).toEqual({ zone: 'Indian/Mauritius', cron: '8 9 * * 2,5' })
+    expect(describeCron('8 9 * * 2,5', CATALOGS.fr)).toBe('mar., ven. à 9 h 08')
+    expect(describeCron('0 7 * * 1-5', CATALOGS.fr)).toBe('en semaine à 7 h 00')
+    expect(describeCron('15 * * * *', CATALOGS.fr)).toBe('toutes les heures')
+    expect(describeCron('0 9 1,15 * *', CATALOGS.fr)).toBe('le 1 et le 15 du mois à 9 h 00')
+  })
+})
+
+describe('status', () => {
+  test('tells a missed run from one that is not due', () => {
+    expect(statusOf(task(), NOW)).toBe('active')
+    expect(statusOf(task({ lastRunAt: NOW - 72 * HOUR }), NOW)).toBe('late')
+    expect(statusOf(task({ lastRunAt: null, createdAt: NOW - HOUR }), NOW)).toBe('active')
+    expect(statusOf(task({ cron: null, nextRunAt: NOW + HOUR }), NOW)).toBe('planned')
+    expect(statusOf(task({ isEnabled: false }), NOW)).toBe('paused')
+    expect(statusOf(task({ isEnabled: false, cron: null }), NOW)).toBe('done')
+    expect(statusOf(task({ isRunning: true }), NOW)).toBe('running')
+    expect(nextRun(task({ isEnabled: false }), NOW)).toBe(null)
+  })
+})
+
+describe('folders', () => {
+  test('uses the choice, then the closest source, then the unsorted folder', () => {
+    expect(folderOf(task({ key: 'local:pinned', source: '' }), layout)).toBe('alpha')
+    expect(folderOf(task(), layout)).toBe('alpha')
+    expect(folderOf(task({ source: '~/work/beta' }), layout)).toBe('work')
+    expect(folderOf(task({ source: '~/workshop' }), layout)).toBe(UNSORTED)
+    expect(folderOf(task({ key: 'local:ghost', source: '' }), layout)).toBe(UNSORTED)
+  })
+  test('survives folders that contain each other', () => {
+    const looped: Layout = { ...layout, folders: [{ id: 'a', label: 'A', parent: 'b' }, { id: 'b', label: 'B', parent: 'a' }], sources: { '~/work': 'a' } }
+    expect(prune(buildTree([task()], looped, ''), () => true).length).toBe(2)
+  })
+  test('keeps an empty folder, and hides one whose tasks are all hidden', () => {
+    const roots = buildTree([task({ source: '~/work' })], { ...layout, folders: [...layout.folders, { id: 'new', label: 'Neuf', parent: null }] }, '')
+    expect(prune(roots, () => true).map(node => node.folder.id)).toEqual(['work', 'new'])
+    expect(prune(roots, () => false).map(node => node.folder.id)).toEqual(['new'])
+  })
+})
+
+describe('cloud', () => {
+  test('keeps live tasks and drops old reminders and moved copies', () => {
+    const raw = { id: 'trig_1', name: 'Veille', enabled: true, cron_expression: 'CRON_TZ=Indian/Mauritius 0 9 * * *', created_kind: 'routine' }
+    expect(toTask(raw, NOW)?.offsetMinutes).toBe(240)
+    expect(toTask({ ...raw, enabled: false, created_kind: 'reminder' }, NOW)).toBe(null)
+    expect(toTask({ ...raw, enabled: false, ended_reason: 'moved_to_project' }, NOW)).toBe(null)
+    expect(toTask({ ...raw, id: undefined }, NOW)).toBe(null)
+  })
+  test('reads a page and refuses another shape', () => {
+    expect(parsePage('{"data":[{}],"next_cursor":"x"}').cursor).toBe('x')
+    let failed = false
+    try { parsePage('{"error":1}') } catch { failed = true }
+    expect(failed).toBe(true)
+  })
+})
+
+describe('map', () => {
+  const folders = ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, label: `Dossier ${id}`, parent: id === 'b' ? 'a' : null, color: '#2f8fd8' }))
+  const tasks = folders.flatMap(({ id }, index) => Array.from({ length: index + 1 }, (_, rank) =>
+    task({ key: `local:${id}${rank}`, title: rank % 2 ? 'Court' : 'Un titre bien plus long que la largeur de sa carte, sur deux lignes', source: id })))
+  const roots = buildTree(tasks, { folders, assignments: {}, sources: Object.fromEntries(folders.map(({ id }) => [id, id])) }, '')
+  const overlaps = (a: Area, b: Area) => a.x < b.x + b.w - 0.01 && b.x < a.x + a.w - 0.01 && a.y < b.y + b.h - 0.01 && b.y < a.y + a.h - 0.01
+
+  test('keeps every node apart and inside, at any width', () => {
+    for (const columns of [30, 48, 80, WIDE_FROM - 1, WIDE_FROM, 160, 260]) {
+      const map = layMap(roots, columns, [])
+      const nodes: Area[] = [map.hub, ...map.headings, ...map.cards]
+      expect(map.cards.length).toBe(tasks.length)
+      expect(map.headings.length).toBe(folders.length)
+      expect(map.isWide).toBe(columns >= WIDE_FROM)
+      expect(map.w <= Math.max(36, columns)).toBe(true)
+      expect([...nodes, ...map.bends].every(one => one.w > 0 && one.h > 0 && one.x >= -0.01 && one.y >= -0.01 && one.x + one.w <= map.w + 0.01 && one.y + one.h <= map.h + 0.01)).toBe(true)
+      expect(nodes.some((one, index) => nodes.slice(index + 1).some(other => overlaps(one, other)))).toBe(false)
+      // Un trait peut toucher une carte, jamais la traverser.
+      expect(map.bends.some(bend => map.cards.some(card => overlaps(bend, { ...card, x: card.x + 0.3, w: card.w - 0.6 })))).toBe(false)
+    }
+  })
+  test('puts branches on both sides of the centre when there is room', () => {
+    const map = layMap(roots, 160, [])
+    expect(map.cards.some(card => card.x < map.hub.x)).toBe(true)
+    expect(map.cards.some(card => card.x > map.hub.x)).toBe(true)
+  })
+  test('drops a folder name already said by the tree', () => {
+    expect(shortTitle('Travail : relire', ['Travail'])).toBe('Relire')
+    expect(shortTitle('Autre : relire', ['Travail'])).toBe('Autre : relire')
+  })
+})
+
+const PANE = {
+  plugin: 'task-tree', component: 'Pane', requestId: 'task-tree',
+  props: { title: 'Mes tâches', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+const HERE = { locale: 'fr-FR', zone: 'Indian/Mauritius', offsetMinutes: 240 }
+const LOCAL = JSON.stringify({ ...HERE, tasks: [task(), task({ key: 'local:late', title: 'Oubliée', lastRunAt: NOW - 90 * HOUR })], layout, errors: [] })
+
+test('the pane shows both sources, and says when the cloud fails', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: LOCAL, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  for (const surface of ['desktop', 'terminal', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /cloud illisibles : hors ligne/ })).toBeDefined()
+    expect(await ui.find({ key: 'task-local:late' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+const FIRE: Run = { sessionId: 'cse_1', startedAt: NOW - HOUR, status: 'unknown', summary: null }
+const LOG = [
+  '(content from cloud scheduled task runs)',
+  '[2026-12-27T05:00:05Z] tool_use mcp__hearthbot__post_message: {"text":"Passage du 27 : **rien** à faire.\\n- Suite"}',
+  '[2026-12-27T05:00:09Z] result: success is_error=false turns=2',
+  '[2026-12-28T05:00:05Z] tool_use mcp__hearthbot__post_message: {"last_message":true,"text":"Deux \\"alertes\\" sur server-one… [+66 chars]',
+  '[2026-12-28T05:00:06Z] tool_result: {"message_id":"x"}',
+  '[2026-12-28T05:00:09Z] result: success is_error=false turns=2',
+].join('\n')
+
+describe('runs', () => {
+  test('splits a persistent session into one run per due time', () => {
+    const runs = parseLog(LOG, task({ isPersistent: true }), FIRE, false, NOW)
+    expect(runs.map(run => run.summary)).toEqual(['Deux "alertes" sur server-one…', 'Passage du 27 : rien à faire. Suite'])
+    expect(runs.map(run => run.status)).toEqual(['done', 'done'])
+    // La plus ancienne est coupée par la page : elle n'est pas montrée.
+    expect(parseLog(LOG, task({ isPersistent: true }), FIRE, true, NOW).length).toBe(1)
+    expect(parseLog(LOG, task(), FIRE, false, NOW).length).toBe(1)
+  })
+  test('tells silence, a tool failure, a failed turn and a run in progress apart', () => {
+    const read = (lines: string[]) => parseLog(lines.join('\n'), task(), FIRE, false, NOW)[0]
+    const end = '[2026-12-28T11:15:09Z] result: success is_error=false'
+    expect(read(['[2026-12-28T11:15:01Z] tool_result: []', end])).toEqual({ ...FIRE, status: 'done', summary: null, note: 'silent' })
+    expect(read(['[2026-12-28T11:15:01Z] tool_result ERROR: timed out', '[2026-12-28T11:15:02Z] tool_result: Acknowledged', end])?.status).toBe('blocked')
+    expect(read(['[2026-12-28T11:15:09Z] result: error is_error=true'])?.status).toBe('failed')
+    expect(read(['[2026-12-28T11:15:09Z] assistant: [thinking]'])).toEqual({ ...FIRE, status: 'running' })
+    expect(read(['[2026-12-28T05:15:09Z] assistant: [thinking]'])?.status).toBe('unknown')
+    expect(read(['format inconnu'])).toEqual(FIRE)
+  })
+  test('remembers past fires once, newest first', () => {
+    const older = { ...FIRE, sessionId: 'cse_0', startedAt: NOW - 25 * HOUR }
+    expect(mergeRuns([older, FIRE], [FIRE]).map(run => run.sessionId)).toEqual(['cse_1', 'cse_0'])
+  })
+  test('builds links, and refuses an unexpected identifier', () => {
+    expect(taskLink(task({ key: 'cloud:trig_1' }))).toBe('claude://claude.ai/epitaxy/scheduled/trig_1')
+    expect(runLink(FIRE)).toBe('claude://claude.ai/code/session_1')
+    expect(runLink({ ...FIRE, sessionId: 'local_a-b' })).toBe('claude://claude.ai/epitaxy/local_a-b')
+    let failed = false
+    try { taskLink(task({ key: 'local:../x?y' })) } catch { failed = true }
+    expect(failed).toBe(true)
+  })
+})
+
+test('a click on a task opens its runs over the tree, and paused tasks wait for their button', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  on('ui.scroll', () => ({}))
+  const clock = mock.clock(on, { now: NOW })
+  const opened: string[] = []
+  const paused = task({ key: 'local:paused', title: 'Endormie', isEnabled: false })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === '/usr/bin/open') opened.push(e.argv[1] ?? '')
+    return { value: { exitCode: 0, stdout: JSON.stringify({ ...HERE, tasks: [paused], layout, errors: [] }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const listed = {
+    id: 'trig_1', name: 'Veille', enabled: true, cron_expression: 'CRON_TZ=Indian/Mauritius 0 9 * * *', last_fired_at: '2026-12-28T05:00:00Z',
+    last_run: { fired_at: '2026-12-28T05:00:00Z', session_id: 'cse_1', status: 'ROUTINE_RUN_STATUS_SUCCEEDED' },
+  }
+  on('tool.call', (_, e) => {
+    const { action } = e as unknown as { action: string }
+    const result = action === 'list'
+      ? { status: 200, json: JSON.stringify({ data: [listed], next_cursor: null }) }
+      : { status: 200, json: '{"next_cursor":null}', summary: LOG }
+    return { result } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'task-local:paused' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Passage manqué' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'En pause' })).toBeUndefined()
+  await ui.press({ key: 'paused' })
+  expect(await ui.find({ type: 'Text', text: 'En pause' })).toBeDefined()
+  expect(await ui.find({ key: 'task-local:paused' })).toBeDefined()
+  expect(await ui.find({ key: 'open' })).toBeUndefined()
+  await ui.press({ key: 'task-cloud:trig_1' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /alertes/ })).toBeDefined()
+  // L'arbre reste dessiné sous la fiche.
+  expect(await ui.find({ key: 'hub' })).toBeDefined()
+  await ui.press({ key: 'open' })
+  expect(opened).toEqual(['claude://claude.ai/epitaxy/scheduled/trig_1'])
+  for (const key of ['close', 'veil']) {
+    await ui.press({ key })
+    expect(await ui.find({ key: 'open' })).toBeUndefined()
+    await ui.press({ key: 'task-cloud:trig_1' })
+    expect(await ui.find({ key: 'open' })).toBeDefined()
+  }
+  await ui.press({ key: 'close' })
+  await ui.press({ key: 'folder-unsorted' })
+  expect(await ui.find({ key: 'task-local:paused' })).toBeUndefined()
+  await ui.press({ key: 'hub' })
+  expect(await ui.find({ key: 'task-local:paused' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a crowded tree still draws, at every width', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  const tasks = Array.from({ length: 120 }, (_, index) => task({ key: `local:t${index}`, title: `Tâche ${index}`, source: index % 2 ? '~/work' : '~/work/alpha' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ...HERE, tasks, layout, errors: [] }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  for (const bodyColumns of [40, 160]) {
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns }, surface: 'desktop' })
+    expect(await ui.find({ key: 'task-local:t119' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('a new folder shows up empty at once, and an empty folder can be removed', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => { toasts.push(String((e as { text?: string }).text)); return { value: undefined } as never })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  let folders = layout.folders
+  on('process.run', (_, e) => {
+    const [, , action, label = '', parent] = e.argv
+    const done = (exitCode: number, stdout: string, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    if (action === 'read') return done(0, JSON.stringify({ ...HERE, tasks: [task()], layout: { ...layout, folders }, errors: [] }))
+    if (action === 'add-folder' && label === 'Alpha') return done(1, '', 'existe déjà ici')
+    if (action === 'add-folder') folders = [...folders, { id: 'new', label, parent: parent ?? null }]
+    if (action === 'color') folders = folders.map(folder => (folder.id === label ? { ...folder, color: parent } : folder))
+    if (action === 'remove-folder') folders = folders.filter(folder => folder.id !== label)
+    return done(0, JSON.stringify({ ...layout, folders }))
+  })
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.input({ key: 'new-folder', text: '  Neuf ' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Neuf' })).toBeDefined()
+  expect(toasts.some(text => text.includes('« Neuf » créé'))).toBe(true)
+  await ui.input({ key: 'new-folder', text: 'Alpha' })
+  await clock.settle()
+  expect(toasts.some(text => text.includes('existe déjà'))).toBe(true)
+  await ui.press({ key: 'folder-alpha' })
+  expect(await ui.find({ key: 'remove' })).toBeUndefined()
+  await ui.press({ key: 'hub' })
+  expect(await ui.find({ key: 'color-#d14d41' })).toBeUndefined()
+  await ui.press({ key: 'folder-new' })
+  await ui.press({ key: 'color-#d14d41' })
+  await clock.settle()
+  expect(folders.find(folder => folder.id === 'new')?.color).toBe('#d14d41')
+  expect(((await ui.find({ type: 'Box', key: 'heading-new' }))?.props as { borderColor?: string } | undefined)?.borderColor).toBe('#d14d41')
+  expect(await ui.find({ key: 'color-auto' })).toBeDefined()
+  await ui.press({ key: 'remove' })
+  await clock.settle()
+  expect(await ui.find({ key: 'folder-new' })).toBeUndefined()
+  expect(await ui.find({ key: 'folder-alpha' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an icon tells the cloud from the Mac, and a one-time task from a recurring one', () => {
+  expect(taskIcon('cloud', 'active', '#123456') === taskIcon('local', 'active', '#123456')).toBe(false)
+  expect(taskIcon('local', 'active', '#123456').includes('fill="#123456"')).toBe(true)
+  expect(taskIcon('local', 'planned', '#123456').includes('fill="none"')).toBe(true)
+  expect(taskIcon('cloud', 'late', '#123456').includes('#123456')).toBe(false)
+})
+
+describe('languages', () => {
+  test('follows the choice, then the app, then English', () => {
+    expect(languageOf('de', 'fr-FR')).toBe('de')
+    expect(languageOf(undefined, 'es_419')).toBe('es')
+    expect(languageOf('auto', 'pt-BR')).toBe('en')
+    expect(languageOf(null, null)).toBe('en')
+  })
+  test('says times, dates and repetition in each language', () => {
+    const say = (language: keyof typeof CATALOGS) => {
+      const m = CATALOGS[language]
+      return [describeCron('5 14 * * 2,5', m), describeCron('0 0 1,15 * *', m), describeCron('0 9 * * 1-5', m), formatDate(NOW, 240, m), relative(NOW - 72 * HOUR, NOW, m), m.tasks(1)]
+    }
+    expect(say('en')).toEqual(['Tue, Fri at 2:05 PM', 'on day 1 and 15 of the month at 12:00 AM', 'on weekdays at 9:00 AM', 'Dec 28, 2026 at 3:30 PM', '3 d ago', '1 task'])
+    expect(say('fr')).toEqual(['mar., ven. à 14 h 05', 'le 1 et le 15 du mois à 0 h 00', 'en semaine à 9 h 00', '28/12/2026 à 15 h 30', 'il y a 3 j', '1 tâche'])
+    expect(say('es')).toEqual(['mar., vie. a las 14:05', 'el día 1 y 15 del mes a las 0:00', 'de lunes a viernes a las 9:00', '28/12/2026, 15:30', 'hace 3 d', '1 tarea'])
+    expect(say('de')).toEqual(['Di., Fr. um 14:05', 'am 1. und 15. des Monats um 0:00', 'Mo. bis Fr. um 9:00', '28.12.2026, 15:30', 'vor 3 Tagen', '1 Aufgabe'])
+  })
+  test('says a repetition of another zone in the time of this computer', () => {
+    const say = (cron: string, there = 0, here = 240) => describeCron(cron, CATALOGS.fr, there, here)
+    expect(say('0 5 10 * *')).toBe('le 10 du mois à 9 h 00')
+    expect(say('30 22 * * *')).toBe('chaque jour à 2 h 30')
+    expect(say('0 22 * * 6')).toBe('dim. à 2 h 00')
+    expect(say('0 22 10 * *')).toBe('le 10 du mois à 22 h 00 (UTC)')
+    expect(say('0 2 1 * *', 240, -210)).toBe('le 1 du mois à 2 h 00 (UTC+4)')
+    expect(say('0 9 * * 1-5', 60, 330)).toBe('en semaine à 13 h 30')
+    expect(say('15 * * * *')).toBe('toutes les heures')
+  })
+  test('translates coded errors, and leaves other texts alone', () => {
+    expect(explain(CATALOGS.en, 'bad-status: 500')).toBe('response 500')
+    expect(explain(CATALOGS.fr, 'folder-exists: Été : 2')).toBe('le dossier « Été : 2 » existe déjà ici')
+    expect(explain(CATALOGS.fr, 'hors ligne')).toBe('hors ligne')
+    expect(explain(CATALOGS.fr, 'constructor')).toBe('constructor')
+  })
+  test('reads the offset of any zone, summer time included', () => {
+    expect(zoneOffset('Indian/Mauritius', NOW)).toBe(240)
+    expect(zoneOffset('Europe/Paris', NOW)).toBe(60)
+    expect(zoneOffset('Europe/Paris', Date.UTC(2026, 6, 1))).toBe(120)
+    expect(zoneOffset('Nowhere/Land', NOW)).toBe(null)
+  })
+})
+
+test('the centre takes the chosen name, and the panel the chosen language', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  const titles: string[] = []
+  on('ui.open', (_, e) => { titles.push(String((e as { title?: string }).title)); return { value: { isPlaced: true } } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  let chosen: Partial<Layout> = {}
+  on('process.run', (_, e) => {
+    const [, , action, value = ''] = e.argv
+    if (action === 'hub') chosen = { ...chosen, hub: value || undefined }
+    if (action === 'language') chosen = { ...chosen, language: value === 'auto' ? undefined : value }
+    const saved = { ...layout, ...chosen }
+    const stdout = JSON.stringify(action === 'read' ? { ...HERE, locale: 'en-US', tasks: [task({ title: '' })], layout: saved, errors: [] } : saved)
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.call', () => ({ deny: 'offline' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const says = async (text: string) => (await ui.find({ type: 'Text', text })) !== undefined
+  expect(await says('My Agents')).toBe(true)
+  expect(await says('Untitled')).toBe(true)
+  expect(await ui.find({ key: 'hub-name' })).toBeUndefined()
+  await ui.press({ key: 'settings' })
+  await ui.input({ key: 'hub-name', text: 'QG' })
+  await clock.settle()
+  expect(await says('QG')).toBe(true)
+  for (const language of LANGUAGES) {
+    await ui.select({ key: 'language', value: language })
+    await clock.settle()
+    expect(await says(CATALOGS[language].legend.active)).toBe(true)
+    expect(await says('QG')).toBe(true)
+    expect(titles.at(-1)).toBe(CATALOGS[language].title)
+  }
+  await ui.select({ key: 'language', value: 'auto' })
+  await ui.input({ key: 'hub-name', text: '' })
+  await clock.settle()
+  expect(await says('My Agents')).toBe(true)
+  await ui.unmount()
+})

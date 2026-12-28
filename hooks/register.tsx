@@ -1,0 +1,604 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderElement } from 'claude-code'
+
+import type { Failure, Folder, Layout, Origin, Report, Run, RunStatus, Snapshot, Task, View } from '../types'
+import { parsePage, toTask, zoneOffset } from './cloud'
+import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
+import type { ColorName, Messages } from './i18n'
+import { taskIcon } from './icon'
+import { runLink, taskLink } from './links'
+import { mergeRuns, parseLog } from './log'
+import { layMap, shortTitle } from './map'
+import type { Area, Bend } from './map'
+import {
+  UNSORTED, allTasks, buildTree, describeCron, findNode, folderOf, formatDate, nextRun, prune, relative, span, statusOf,
+} from './model'
+import type { Node, Status } from './model'
+
+const PANE = 'task-tree'
+/** Couleurs proposées pour un dossier : lisibles en trait et en fond léger, en clair comme en sombre. */
+const PALETTE: { value: string; name: ColorName }[] = [
+  { value: '#2f8fd8', name: 'blue' }, { value: '#5b6ee1', name: 'indigo' }, { value: '#8a63d2', name: 'violet' },
+  { value: '#a855a0', name: 'plum' }, { value: '#c9477a', name: 'pink' }, { value: '#d14d41', name: 'red' },
+  { value: '#d9822b', name: 'orange' }, { value: '#b8860b', name: 'ochre' }, { value: '#6b8e23', name: 'olive' },
+  { value: '#3f9b57', name: 'green' }, { value: '#2ca58d', name: 'emerald' }, { value: '#0e9aa7', name: 'turquoise' },
+  { value: '#946c3f', name: 'brown' }, { value: '#7d8590', name: 'gray' },
+]
+const VEIL = '#00000059'
+const REFRESH_EVERY = 5 * 60_000
+const MAX_PAGES = 20
+
+const EMPTY_LAYOUT: Layout = { folders: [], assignments: {}, sources: {} }
+const EMPTY: Snapshot = { tasks: [], layout: EMPTY_LAYOUT, readAt: null, isLoading: true, errors: [], locale: null, zone: null, offsetMinutes: 0 }
+
+const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
+const view = atom({ plugin: 'task-tree', key: 'view' } as const, { focus: null, selected: null, top: 0, showDone: false, showPaused: false, showSettings: false } as View, { shape: 'view-4' })
+const reports = atom({ plugin: 'task-tree', key: 'reports' } as const, {} as Record<string, Report>, { shape: 'reports-2' })
+
+const GLYPH: Record<Status, string> = { running: '▶', late: '!', active: '●', planned: '○', paused: '‖', done: '✓' }
+const TONE: Partial<Record<Status, 'success' | 'error'>> = { running: 'success', late: 'error' }
+
+const RUN_GLYPH: Record<RunStatus, string> = { done: '✓', running: '▶', blocked: '!', failed: '✗', unknown: '?' }
+const RUN_TONE: Partial<Record<RunStatus, 'success' | 'warning' | 'error'>> = { done: 'success', running: 'success', blocked: 'warning', failed: 'error' }
+
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+const runScript = async ($: EngineInterface, args: string[]) => {
+  const { exitCode, stdout, stderr } = await $.process.run(['/usr/bin/python3', `${$.plugin.root}/scripts/collect.py`, ...args], { timeoutMs: 60_000 })
+  if (exitCode !== 0) throw new Error(stderr.trim().split('\n').pop() || `exit-code: ${exitCode}`)
+  return JSON.parse(stdout) as unknown
+}
+
+const readCloud = async ($: EngineInterface, now: number): Promise<Task[]> => {
+  const tasks: Task[] = []
+  let cursor: string | null = null
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const answer = await $.tool.call({ tool: 'RemoteTrigger', action: 'list', ...(cursor ? { cursor } : {}) })
+    if (answer.deny !== undefined) throw new Error(answer.deny)
+    if (answer.isError) throw new Error(answer.text?.slice(0, 160) ?? 'call-refused')
+    const { status, json } = answer.result as { status: number; json: string }
+    if (status !== 200) throw new Error(`bad-status: ${status}`)
+    const { items, cursor: following } = parsePage(json)
+    for (const item of items) {
+      const task = toTask(item, now)
+      if (task) tasks.push(task)
+    }
+    if (!following || following === cursor) return tasks
+    cursor = following
+  }
+  throw new Error('too-many-pages')
+}
+
+/** Le cloud ne garde que le dernier départ : les précédents sont notés ici au fil des lectures. */
+const rememberFires = async ($: EngineInterface, tasks: Task[]): Promise<Task[]> => {
+  const seen = ((await $.store.get('fires')) ?? {}) as Record<string, Run[]>
+  const merged = tasks.map(task => (task.isPersistent ? task : { ...task, runs: mergeRuns(seen[task.key] ?? [], task.runs) }))
+  await $.store.set('fires', Object.fromEntries(merged.filter(task => !task.isPersistent && task.runs.length > 0).map(task => [task.key, task.runs])))
+  return merged
+}
+
+const readLog = async ($: EngineInterface, task: Task, fire: Run, now: number): Promise<Run[]> => {
+  const answer = await $.tool.call({ tool: 'RemoteTrigger', action: 'get_run_log', session_id: fire.sessionId })
+  if (answer.deny !== undefined) throw new Error(answer.deny)
+  if (answer.isError) throw new Error(answer.text?.slice(0, 160) ?? 'call-refused')
+  const { status, json, summary } = answer.result as { status: number; json: string; summary?: string }
+  if (status !== 200) throw new Error(`bad-status: ${status}`)
+  const hasOlder = Boolean((JSON.parse(json) as { next_cursor?: string | null }).next_cursor)
+  return parseLog(summary ?? '', task, fire, hasOlder, now)
+}
+
+/** Lit les bilans d'une tâche cloud ; ceux du Mac arrivent avec la liste. */
+const loadReport = async ($: EngineInterface, task: Task) => {
+  if (task.origin === 'local' || task.runs.length === 0) return
+  const set = (patch: Partial<Report>) =>
+    update($, reports, all => ({ ...all, [task.key]: { runs: [], isLoading: false, error: null, ...all[task.key], ...patch } }))
+  await set({ isLoading: true, error: null })
+  const now = await $.clock.now()
+  const fires = task.isPersistent ? task.runs.slice(0, 1) : task.runs
+  const answers = await Promise.allSettled(fires.map(fire => readLog($, task, fire, now)))
+  const failure = answers.find(answer => answer.status === 'rejected')
+  await set({
+    // Une exécution dont le journal est illisible reste listée, sans bilan.
+    runs: answers.flatMap((answer, index) => (answer.status === 'fulfilled' ? answer.value : fires.slice(index, index + 1))),
+    isLoading: false,
+    error: failure ? reason(failure.reason) : null,
+  })
+}
+
+/** Textes dans la langue du moment. */
+const messages = async ($: EngineInterface): Promise<Messages> => {
+  const { layout, locale } = await read($, snapshot)
+  return CATALOGS[languageOf(layout.language, locale)]
+}
+
+/** Avant la première lecture, la langue de la dernière session. */
+const lastMessages = async ($: EngineInterface): Promise<Messages> => {
+  const saved = await $.store.get('language').catch(() => null)
+  return CATALOGS[languageOf(typeof saved === 'string' ? saved : null, null)]
+}
+
+/** Garde la langue pour la prochaine session, et refait le titre du panneau si elle change. */
+const rememberLanguage = async ($: EngineInterface) => {
+  const { layout, locale } = await read($, snapshot)
+  if (layout.language === undefined && locale === null) return
+  const language = languageOf(layout.language, locale)
+  if ((await $.store.get('language')) === language) return
+  await $.store.set('language', language)
+  await $.ui.open({ id: PANE, title: CATALOGS[language].title })
+}
+
+const change = ($: EngineInterface, patch: Partial<View>) => update($, view, current => ({ ...current, ...patch }))
+
+/** Ouvre la fiche tout de suite, à la hauteur visible ; les bilans arrivent ensuite. */
+const openTask = async ($: EngineInterface, task: Task, top: number) => {
+  await change($, { selected: task.key, top })
+  // Clic juste après un défilement : la hauteur connue peut dater, on ramène alors la fiche à l'écran.
+  void $.ui.scroll({ in: PANE, to: { key: 'close' } }).catch(() => undefined)
+  void loadReport($, task)
+}
+
+/** Ouvre un lien `claude://` dans l'app, sur ce Mac. */
+const follow = async ($: EngineInterface, link: () => string) => {
+  try {
+    const { exitCode, stderr } = await $.process.run(['/usr/bin/open', link()], { timeoutMs: 10_000 })
+    if (exitCode !== 0) throw new Error(stderr.trim() || `exit-code: ${exitCode}`)
+  } catch (error) {
+    const m = await messages($)
+    $.ui.toast(m.failures.open(explain(m, reason(error))))
+  }
+}
+
+/** Relit tout. Une source en échec garde ses dernières tâches connues. */
+const refresh = async ($: EngineInterface) => {
+  await update($, snapshot, state => ({ ...state, isLoading: true }))
+  const now = await $.clock.now()
+  const [local, cloud] = await Promise.allSettled([
+    runScript($, ['read']) as Promise<Pick<Snapshot, 'tasks' | 'layout' | 'locale' | 'zone' | 'offsetMinutes'> & { errors: string[] }>,
+    readCloud($, now).then(tasks => rememberFires($, tasks)),
+  ])
+  await update($, snapshot, state => ({
+    tasks: [
+      ...(local.status === 'fulfilled' ? local.value.tasks : state.tasks.filter(task => task.origin === 'local')),
+      ...(cloud.status === 'fulfilled' ? cloud.value : state.tasks.filter(task => task.origin === 'cloud')),
+    ],
+    layout: local.status === 'fulfilled' ? local.value.layout : state.layout,
+    locale: local.status === 'fulfilled' ? local.value.locale : state.locale,
+    zone: local.status === 'fulfilled' ? local.value.zone : state.zone,
+    offsetMinutes: local.status === 'fulfilled' ? local.value.offsetMinutes : state.offsetMinutes,
+    readAt: now,
+    isLoading: false,
+    errors: [
+      ...(local.status === 'fulfilled'
+        ? local.value.errors.map((message): Failure => ({ source: 'other', reason: message }))
+        : [{ source: 'local', reason: reason(local.reason) } as const]),
+      ...(cloud.status === 'rejected' ? [{ source: 'cloud', reason: reason(cloud.reason) } as const] : []),
+    ],
+  }))
+  await rememberLanguage($)
+}
+
+const saveLayout = async ($: EngineInterface, args: string[]): Promise<Layout | null> => {
+  try {
+    const layout = (await runScript($, args)) as Layout
+    await update($, snapshot, state => ({ ...state, layout }))
+    return layout
+  } catch (error) {
+    const m = await messages($)
+    $.ui.toast(m.failures.save(explain(m, reason(error))))
+    return null
+  }
+}
+
+/** Crée un dossier, le dit, et l'amène à l'écran : le champ est en bas, l'arbre bien plus haut. */
+const addFolder = async ($: EngineInterface, label: string, parent: string | null) => {
+  const layout = await saveLayout($, ['add-folder', label, ...(parent === null ? [] : [parent])])
+  const created = layout?.folders.at(-1)
+  if (!created) return
+  $.ui.toast((await messages($)).folder.created(created.label))
+  await $.ui.scroll({ in: PANE, to: { key: `folder-${created.id}` }, block: 'center' }).catch(() => undefined)
+}
+
+const removeFolder = async ($: EngineInterface, folder: Folder) => {
+  if (await saveLayout($, ['remove-folder', folder.id])) await change($, { focus: folder.parent })
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    const m = await lastMessages($)
+    await $.command.register({ name: 'task-tree', description: m.command })
+    void $.ui.open({ id: PANE, title: m.title })
+    void refresh($)
+    $.clock.every(REFRESH_EVERY, () => void refresh($))
+    return started
+  })
+
+  on('command.run', { command: 'task-tree' }, async $ => {
+    const m = await messages($)
+    await $.ui.open({ id: PANE, title: m.title })
+    void refresh($)
+    return { text: m.opened }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const state = await read($, snapshot)
+    const { focus, selected, top, showDone, showPaused, showSettings } = await read($, view)
+    const reportOf = await read($, reports)
+    const now = await $.clock.now()
+    const { layout } = state
+    const m = CATALOGS[languageOf(layout.language, state.locale)]
+    const hub = layout.hub ?? m.hub
+    const titleOf = (one: Task) => one.title || m.untitled
+    /** Décalage de l'ordinateur à cette date, heure d'été comprise. */
+    const offsetAt = (at: number) => (state.zone === null ? null : zoneOffset(state.zone, at)) ?? state.offsetMinutes
+    const dateOf = (at: number) => formatDate(at, offsetAt(at), m)
+    const offsetNow = offsetAt(now)
+
+    const everything = buildTree(state.tasks.map(one => ({ ...one, title: titleOf(one) })), layout, m.unsorted)
+    const roots = prune(everything, one => {
+      const status = statusOf(one, now)
+      return status === 'done' ? showDone : status === 'paused' ? showPaused : true
+    })
+    const pausedCount = state.tasks.filter(one => statusOf(one, now) === 'paused').length
+    const focused = findNode(roots, focus)
+    const task = state.tasks.find(one => one.key === selected)
+    const shown = focused ? allTasks(focused) : roots.flatMap(allTasks)
+    // Un dossier dont les tâches sont seulement masquées n'est pas vide.
+    const whole = findNode(everything, focus)
+    const isEmpty = whole !== null && whole.folder.id !== UNSORTED && whole.children.length === 0 && whole.tasks.length === 0
+    const late = shown.filter(one => statusOf(one, now) === 'late')
+    const running = shown.filter(one => statusOf(one, now) === 'running')
+    const labels = layout.folders.map(folder => folder.label)
+    const { offset, bodyRows } = e.props.scroll
+
+    if (e.props.placement === 'widget') {
+      return <Text>{m.tasks(shown.length)}, {m.summary.running(running.length)}, {m.summary.late(late.length)}</Text>
+    }
+
+    const branches: Node[] = focused ? [focused] : roots
+
+    const rhythm = (one: Task) => {
+      const upcoming = nextRun(one, now)
+      return one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : upcoming ? dateOf(upcoming) : m.cron.once
+    }
+    const timing = (one: Task, status: Status) => {
+      if (status === 'running') return m.status.running
+      if (status === 'late') return one.lastRunAt ? m.notStartedFor(span(one.lastRunAt, now, m)) : m.neverStarted
+      const upcoming = nextRun(one, now)
+      return upcoming ? relative(upcoming, now, m) : m.status[status]
+    }
+
+    /** Icône d'une tâche : sa forme dit où elle tourne. */
+    const icon = (origin: Origin | 'any', status: Status, color?: string) => {
+      if (e.surface === 'terminal') return <Text color={TONE[status]}>{GLYPH[status]}</Text>
+      const { Svg } = $.ui.resolve(e)
+      const alt = origin === 'any' ? '' : origin === 'cloud' ? m.legend.cloud : m.legend.local
+      return (
+        <Box width={2} flexShrink={0} padding={0}>
+          <Svg source={taskIcon(origin, status, color)} alt={alt} width={16} height={16} />
+        </Box>
+      )
+    }
+
+    const at = ({ x, y, w, h }: Area) => ({ position: 'absolute', left: x, top: y, width: w, height: h }) as const
+
+    /** Un cadre arrondi plus grand que la zone, dont seul un angle dépasse. */
+    const bend = (one: Bend) => {
+      const [edge, side] = one.corner.split('-') as ['top' | 'bottom', 'left' | 'right']
+      return (
+        <Box {...at(one)} overflow="hidden">
+          <Box position="absolute" {...{ [edge]: 0, [side]: 0 }} width={one.w + 6} height={one.h + 3} padding={0} borderStyle="bold" borderColor={one.color} />
+        </Box>
+      )
+    }
+
+    /** L'arbre de l'app : chaque nœud est un vrai bouton, posé sur les traits. */
+    const chart = () => {
+      const map = layMap(branches, e.props.bodyColumns, labels, hub)
+      return (
+        <Box alignSelf="center" flexShrink={0} width={map.w} height={map.h}>
+          {map.bends.map(bend)}
+          <Box {...at(map.hub)}>
+            <Button key="hub" plain label={focused ? `${hub}, ${m.actions.showAll}` : hub} onPress={() => change($, { focus: null })}>
+              <Box width={map.hub.w} height={map.hub.h} flexDirection="column" alignItems="center" justifyContent="center" padding={0} borderStyle="round" borderColor="text" backgroundColor="text">
+                <Text size="heading" weight="semibold" color="inverseText" wrap="truncate">{hub}</Text>
+                <Text size="caption" color="inverseText">{focused ? m.actions.showAll : m.tasks(shown.length)}</Text>
+              </Box>
+            </Button>
+          </Box>
+          {map.headings.map(one => (
+            <Box {...at(one)}>
+              <Button key={`folder-${one.node.folder.id}`} plain label={m.folder.describe(one.node.folder.label, one.count)} onPress={() => change($, { focus: focus === one.node.folder.id ? null : one.node.folder.id })}>
+                <Box
+                  key={`heading-${one.node.folder.id}`} width={one.w} height={one.h} alignItems="center" justifyContent="center" gap={1} padding={0}
+                  borderStyle="bold" borderColor={one.color} backgroundColor={`${one.color}2e`} hover={{ backgroundColor: `${one.color}55` }}
+                >
+                  <Text weight="semibold" wrap="truncate">{one.node.folder.label}</Text>
+                  <Text size="caption" dimColor>{one.count}</Text>
+                </Box>
+              </Button>
+            </Box>
+          ))}
+          {map.cards.map(one => {
+            const status = statusOf(one.task, now)
+            const isQuiet = status === 'paused' || status === 'done'
+            return (
+              <Box {...at(one)}>
+                <Button key={`task-${one.task.key}`} plain label={`${one.title}, ${m.status[status]}, ${one.task.origin === 'cloud' ? m.details.cloud : m.details.local}`} onPress={() => openTask($, one.task, offset)}>
+                  <Box
+                    key={`card-${one.task.key}`} width={one.w} height={one.h} flexDirection="column" justifyContent="center" paddingX={1.4} paddingY={0}
+                    borderStyle="round" borderColor={TONE[status] ?? 'promptBorder'} backgroundColor="userMessageBackground"
+                    hover={{ borderColor: one.color, backgroundColor: 'userMessageBackgroundHover' }}
+                  >
+                    <Box alignItems="center" gap={1}>
+                      {icon(one.task.origin, status, one.color)}
+                      <Text size="body" weight="semibold" dimColor={isQuiet} maxLines={one.lines}>{one.title}</Text>
+                    </Box>
+                    <Box justifyContent="space-between" gap={1} paddingLeft={3}>
+                      <Text size="caption" dimColor wrap="truncate">{rhythm(one.task)}</Text>
+                      <Box flexShrink={0}>
+                        <Text size="caption" color={TONE[status]} dimColor={TONE[status] === undefined}>{timing(one.task, status)}</Text>
+                      </Box>
+                    </Box>
+                  </Box>
+                </Button>
+              </Box>
+            )
+          })}
+        </Box>
+      )
+    }
+
+    /** Le même arbre en lignes, là où les cartes ne se dessinent pas. */
+    const outline = (node: Node): RenderElement => (
+      <Box flexDirection="column">
+        <Button key={`folder-${node.folder.id}`} plain onPress={() => change($, { focus: focus === node.folder.id ? null : node.folder.id })}>
+          <Text bold color={node.color}>{node.folder.label}</Text> <Text dimColor>{allTasks(node).length}</Text>
+        </Button>
+        <Box flexDirection="column" paddingLeft={2}>
+          {node.tasks.map(one => {
+            const status = statusOf(one, now)
+            return (
+              <Button key={`task-${one.key}`} plain onPress={() => openTask($, one, offset)}>
+                <Text color={TONE[status]}>{GLYPH[status]}</Text> <Text bold>{shortTitle(one.title, labels)}</Text> <Text dimColor>{rhythm(one)}, {one.origin === 'cloud' ? m.legend.cloud : m.legend.local}</Text>
+              </Button>
+            )
+          })}
+          {node.children.map(outline)}
+        </Box>
+      </Box>
+    )
+
+    const fact = (label: string, value: string, detail: string) => (
+      <Box flexDirection="column" flexGrow={1}>
+        <Text size="caption" dimColor>{label}</Text>
+        <Text weight="medium">{value}</Text>
+        {detail !== '' && <Text size="caption" dimColor>{detail}</Text>}
+      </Box>
+    )
+
+    const picker = (one: Task) => {
+      const place = folderOf(one, layout)
+      const options = [
+        ...(place === UNSORTED ? [{ value: UNSORTED, label: m.unsorted }] : []),
+        ...layout.folders.map(folder => {
+          const parent = layout.folders.find(candidate => candidate.id === folder.parent)
+          return { value: folder.id, label: parent ? `${parent.label} / ${folder.label}` : folder.label }
+        }),
+      ]
+      if (options.length === 0) return null
+      const { Select } = $.ui.resolve(e)
+      return (
+        <Select
+          key={`move-${one.key}`}
+          label={m.details.moveTo}
+          options={options}
+          value={place}
+          onSelect={value => {
+            if (value !== UNSORTED) void saveLayout($, ['assign', one.key, value])
+          }}
+        />
+      )
+    }
+
+    const details = (one: Task) => {
+      const upcoming = nextRun(one, now)
+      const status = statusOf(one, now)
+      const home = findNode(everything, folderOf(one, layout))
+      const report = reportOf[one.key]
+      const runs = report && report.runs.length > 0 ? report.runs : one.runs
+      const isLoading = report?.isLoading ?? false
+      const missing = (run: Run) => (isLoading ? m.details.readingReport : run.status === 'running' ? m.details.runInProgress : m.details.noReport)
+      const story = (run: Run) => (run.note === 'silent' ? m.details.silent : run.note === 'error' ? m.details.blocked(run.summary ?? '') : run.summary ?? missing(run))
+      return (
+        <Box flexDirection="column" gap="md">
+          <Box flexDirection="column" gap="xs">
+            <Box justifyContent="space-between" alignItems="center" gap="sm">
+              <Box alignItems="center" gap={1}>
+                {icon(one.origin, status, home?.color)}
+                <Text size="footnote" dimColor>{home?.folder.label ?? m.unsorted}, {one.origin === 'cloud' ? m.details.cloud : m.details.local}</Text>
+              </Box>
+              <Button key="close" label={m.actions.close} onPress={() => change($, { selected: null })} />
+            </Box>
+            <Text size="title" weight="semibold">{titleOf(one)}</Text>
+            <Text color={TONE[status]} dimColor={TONE[status] === undefined}>{m.status[status]}</Text>
+          </Box>
+          <Box gap="md" flexWrap="wrap">
+            {fact(m.details.repeats, one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : m.cron.once, '')}
+            {fact(m.details.lastStart, one.lastRunAt ? relative(one.lastRunAt, now, m) : m.details.none, one.lastRunAt ? dateOf(one.lastRunAt) : '')}
+            {fact(m.details.next, upcoming ? relative(upcoming, now, m) : m.details.noNext, upcoming ? dateOf(upcoming) : '')}
+          </Box>
+          <Box>
+            <Button key="open" variant="primary" label={m.actions.openTask} onPress={() => follow($, () => taskLink(one))} />
+          </Box>
+          <Box flexDirection="column" gap="sm">
+            <Text weight="semibold">{isLoading ? m.details.runsLoading : m.details.runs}</Text>
+            {report?.error && <Text color="error">{m.failures.report(explain(m, report.error))}</Text>}
+            {runs.length === 0 && <Text dimColor>{m.details.noRuns}</Text>}
+            {runs.map(run => (
+              <Box flexDirection="column">
+                <Box justifyContent="space-between" alignItems="center" gap="sm">
+                  <Text>
+                    <Text weight="medium" color={RUN_TONE[run.status]}>{RUN_GLYPH[run.status]} {m.run[run.status]}</Text> <Text size="footnote" dimColor>{dateOf(run.startedAt)}</Text>
+                  </Text>
+                  <Button key={`run-${run.sessionId}-${run.startedAt}`} plain dimColor label={m.actions.openRun} onPress={() => follow($, () => runLink(run))} />
+                </Box>
+                <Text size="footnote" dimColor={run.summary === null} maxLines={4}>{story(run)}</Text>
+              </Box>
+            ))}
+            {one.origin === 'cloud' && !one.isPersistent && runs.length < 5 && (
+              <Text size="caption" dimColor>{m.details.cloudHistory}</Text>
+            )}
+          </Box>
+          {one.summary !== '' && (
+            <Box flexDirection="column">
+              <Text weight="semibold">{m.details.prompt}</Text>
+              <Text size="footnote" dimColor maxLines={4}>{one.summary}</Text>
+            </Box>
+          )}
+          {picker(one)}
+        </Box>
+      )
+    }
+
+    if (task && e.surface !== 'desktop') return details(task)
+
+    /** La fiche par-dessus l'arbre ; un clic à côté la ferme. */
+    const modal = (one: Task) => {
+      const width = Math.min(72, Math.max(30, e.props.bodyColumns - 4))
+      return (
+        <Box position="absolute" top={0} left={0} right={0} bottom={0} flexDirection="column">
+          <Box position="absolute" top={0} left={0} right={0} bottom={0} flexDirection="column" overflow="hidden">
+            <Button key="veil" plain label={m.actions.closeDetails} onPress={() => change($, { selected: null })}>
+              <Box width="100%" height={2000} backgroundColor={VEIL} />
+            </Button>
+          </Box>
+          <Box
+            position="absolute" top={top + 1} left={Math.max(0, (e.props.bodyColumns - width) / 2)} width={width} flexDirection="column"
+            paddingX={3} paddingY={2.4} borderStyle="round" borderColor="promptBorder" backgroundColor="composerSidebarBackground"
+          >
+            {details(one)}
+          </Box>
+        </Box>
+      )
+    }
+
+    /** Un clic applique la couleur au dossier, et à ses sous-dossiers qui n'ont pas la leur. */
+    const palette = ({ folder }: Node) => (
+      <Box alignItems="center" flexWrap="wrap" gap="xs">
+        <Text dimColor>{m.folder.color}</Text>
+        {PALETTE.map(({ value, name }) => (
+          <Button key={`color-${value}`} plain label={value === folder.color ? m.folder.currentColor(m.colors[name]) : m.colors[name]} onPress={() => saveLayout($, ['color', folder.id, value])}>
+            <Box
+              key={`swatch-${value}`} width={3} height={1.2} padding={0} borderStyle="bold" backgroundColor={value}
+              borderColor={value === folder.color ? 'text' : value} hover={{ borderColor: 'text' }}
+            />
+          </Button>
+        ))}
+        {folder.color !== undefined && (
+          <Button key="color-auto" plain dimColor label={folder.parent === null ? m.folder.autoColor : m.folder.parentColor} onPress={() => saveLayout($, ['color', folder.id, 'auto'])} />
+        )}
+      </Box>
+    )
+
+    const newFolder = () => {
+      const { Input } = $.ui.resolve(e)
+      return (
+        <Input
+          key="new-folder"
+          label={focused && focused.folder.id !== UNSORTED ? m.folder.createIn(focused.folder.label) : m.folder.create}
+          placeholder={m.folder.name}
+          submitLabel={m.folder.submit}
+          onSubmit={value => {
+            if (value.trim() !== '') void addFolder($, value.trim(), focused && focused.folder.id !== UNSORTED ? focused.folder.id : null)
+          }}
+        />
+      )
+    }
+
+    /** Le nom vidé revient à celui de la langue. */
+    const settings = () => {
+      const { Input, Select } = $.ui.resolve(e)
+      return (
+        <Box flexWrap="wrap" alignItems="center" gap="md">
+          <Input key="hub-name" label={m.settings.hub} placeholder={m.hub} value={layout.hub ?? ''} submitLabel={m.settings.hubSubmit} onSubmit={value => void saveLayout($, ['hub', value])} />
+          <Select
+            key="language"
+            label={m.settings.language}
+            options={[{ value: 'auto', label: m.settings.auto }, ...LANGUAGES.map(code => ({ value: code, label: CATALOGS[code].name }))]}
+            value={layout.language ?? 'auto'}
+            onSelect={value => void saveLayout($, ['language', value]).then(() => rememberLanguage($))}
+          />
+        </Box>
+      )
+    }
+
+    /** Le gris n'est expliqué que lorsqu'il est à l'écran. */
+    const legend = () => {
+      const entries: [Status, string][] = [
+        ['active', m.legend.active],
+        ['planned', m.legend.planned],
+        ['running', m.legend.running],
+        ['late', m.legend.late],
+        ...(showPaused ? [['paused', m.legend.paused] as [Status, string]] : []),
+        ...(showDone ? [['done', m.legend.done] as [Status, string]] : []),
+      ]
+      return (
+        <Box key="legend" flexWrap="wrap" alignItems="center" gap="md">
+          {e.surface === 'desktop' && (['cloud', 'local'] as const).map(origin => (
+            <Box alignItems="center" gap={1}>
+              {icon(origin, 'active')}
+              <Text size="caption" dimColor>{m.legend[origin]}</Text>
+            </Box>
+          ))}
+          {entries.map(([status, label]) => (
+            <Box alignItems="center" gap={1}>
+              {icon('any', status)}
+              <Text size="caption" dimColor>{label}</Text>
+            </Box>
+          ))}
+          <Text size="caption" dimColor>{m.legend.color}</Text>
+        </Box>
+      )
+    }
+
+    const page = (
+      <Box flexDirection="column" gap="md">
+        <Box justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
+          <Text>
+            <Text weight="semibold">{m.tasks(shown.length)}</Text>
+            <Text dimColor>, {m.summary.running(running.length)}</Text>
+            {late.length > 0 && <Text color="error">, {m.summary.late(late.length)}</Text>}
+            <Text dimColor>{state.readAt ? `, ${m.summary.readAt(relative(state.readAt, now, m))}` : ''}</Text>
+          </Text>
+          <Box gap="xs" flexWrap="wrap">
+            {isEmpty && focused && <Button key="remove" label={m.actions.removeFolder} onPress={() => removeFolder($, focused.folder)} />}
+            {focused && <Button key="back" label={m.actions.showAll} onPress={() => change($, { focus: null })} />}
+            {pausedCount > 0 && (
+              <Button key="paused" label={showPaused ? m.actions.hidePaused : m.actions.showPaused(pausedCount)} onPress={() => change($, { showPaused: !showPaused })} />
+            )}
+            <Button key="done" label={showDone ? m.actions.hideDone : m.actions.showDone} onPress={() => change($, { showDone: !showDone })} />
+            {e.props.placement !== 'full' && <Button key="expand" label={m.actions.expand} onPress={() => $.ui.open({ id: PANE, title: m.title, placement: 'full' })} />}
+            <Button key="settings" label={showSettings ? m.actions.hideSettings : m.actions.settings} onPress={() => change($, { showSettings: !showSettings })} />
+            <Button key="refresh" label={state.isLoading ? m.actions.loading : m.actions.refresh} onPress={() => refresh($)} />
+          </Box>
+        </Box>
+        {state.errors.map(failure => <Text color="error">{failure.source === 'other' ? explain(m, failure.reason) : m.failures[failure.source](explain(m, failure.reason))}</Text>)}
+        {showSettings && settings()}
+        {focused && focused.folder.id !== UNSORTED && palette(focused)}
+        {shown.length === 0 && <Text dimColor>{state.isLoading ? m.loadingTasks : focused ? m.folder.empty : m.noTasks}</Text>}
+        {branches.length > 0 && (e.surface === 'desktop' ? chart() : <Box flexDirection="column" gap="sm">{branches.map(outline)}</Box>)}
+        {newFolder()}
+        {legend()}
+      </Box>
+    )
+    if (e.surface !== 'desktop') return page
+    return (
+      <Box flexDirection="column" minHeight={task ? top + bodyRows : undefined}>
+        {page}
+        {task && modal(task)}
+      </Box>
+    )
+  })
+}
