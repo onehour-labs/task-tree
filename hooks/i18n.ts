@@ -76,7 +76,7 @@ export type ColorName =
 
 export type Reason =
   | 'call-refused' | 'bad-status' | 'too-many-pages' | 'unexpected-id' | 'not-a-list' | 'exit-code'
-  | 'app-not-found' | 'busy-unreadable' | 'sessions-unreadable' | 'folder-exists' | 'folder-in-use' | 'unknown-folder'
+  | 'app-not-found' | 'layout-busy' | 'sessions-unreadable' | 'folder-exists' | 'folder-in-use' | 'unknown-folder'
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
@@ -157,7 +157,7 @@ const en: Messages = {
     'not-a-list': () => 'response without a list',
     'exit-code': detail => `code ${detail}`,
     'app-not-found': () => 'Claude app data not found on this computer',
-    'busy-unreadable': detail => `Running sessions could not be read: ${detail}`,
+    'layout-busy': () => 'another session is changing the folders, try again',
     'sessions-unreadable': detail => `Unreadable sessions: ${detail}`,
     'folder-exists': detail => `the folder “${detail}” already exists here`,
     'folder-in-use': () => 'this folder is still in use',
@@ -241,7 +241,7 @@ const fr: Messages = {
     'not-a-list': () => 'réponse sans liste',
     'exit-code': detail => `code ${detail}`,
     'app-not-found': () => "données de l'app Claude introuvables sur cet ordinateur",
-    'busy-unreadable': detail => `Sessions en cours illisibles : ${detail}`,
+    'layout-busy': () => 'une autre session modifie les dossiers, réessayer',
     'sessions-unreadable': detail => `Sessions illisibles : ${detail}`,
     'folder-exists': detail => `le dossier « ${detail} » existe déjà ici`,
     'folder-in-use': () => 'ce dossier sert encore',
@@ -325,7 +325,7 @@ const es: Messages = {
     'not-a-list': () => 'respuesta sin lista',
     'exit-code': detail => `código ${detail}`,
     'app-not-found': () => 'datos de la app Claude no encontrados en este ordenador',
-    'busy-unreadable': detail => `No se pudieron leer las sesiones en curso: ${detail}`,
+    'layout-busy': () => 'otra sesión está modificando las carpetas, inténtalo de nuevo',
     'sessions-unreadable': detail => `Sesiones ilegibles: ${detail}`,
     'folder-exists': detail => `la carpeta «${detail}» ya existe aquí`,
     'folder-in-use': () => 'esta carpeta aún se usa',
@@ -409,7 +409,7 @@ const de: Messages = {
     'not-a-list': () => 'Antwort ohne Liste',
     'exit-code': detail => `Code ${detail}`,
     'app-not-found': () => 'Daten der Claude-App auf diesem Computer nicht gefunden',
-    'busy-unreadable': detail => `Laufende Sitzungen nicht lesbar: ${detail}`,
+    'layout-busy': () => 'eine andere Sitzung ändert gerade die Ordner, bitte erneut versuchen',
     'sessions-unreadable': detail => `Nicht lesbare Sitzungen: ${detail}`,
     'folder-exists': detail => `der Ordner „${detail}“ existiert hier bereits`,
     'folder-in-use': () => 'dieser Ordner wird noch verwendet',

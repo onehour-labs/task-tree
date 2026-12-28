@@ -1,10 +1,13 @@
+import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 import type { Layout, Run, Task } from '../types'
 import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import { taskIcon } from './icon'
+import { addFolder, assign, paint, removeFolder, rename, speak } from './layout'
 import { runLink, taskLink } from './links'
+import { toSession } from './local'
 import { mergeRuns, parseLog } from './log'
 import { WIDE_FROM, layMap, shortTitle } from './map'
 import type { Area } from './map'
@@ -136,8 +139,63 @@ const PANE = {
 
 /** Le panneau, déjà ouvert. */
 const UP = [{ id: 'task-tree', title: '', isShown: true, isFocused: false, isPlaced: true }] as never
-const HERE = { locale: 'fr-FR', zone: 'Indian/Mauritius', offsetMinutes: 240 }
-const LOCAL = JSON.stringify({ ...HERE, tasks: [task(), task({ key: 'local:late', title: 'Oubliée', lastRunAt: NOW - 90 * HOUR })], layout, errors: [] })
+
+const APP = '/Users/me/Library/Application Support/Claude'
+const STORE = `${APP}/claude-code-sessions/account/organization`
+const LAYOUT = '/Users/me/.claude/task-tree/layout.json'
+
+/** Une tâche telle que l'app l'écrit dans son registre. */
+const entry = (patch: Record<string, unknown> = {}) => ({
+  id: 'a', displayName: 'Alpha', cronExpression: '0 9 * * *', enabled: true, createdAt: '2026-01-01T00:00:00Z',
+  lastRunAt: '2026-12-28T05:03:00Z', filePath: '/Users/me/.claude/scheduled-tasks/a/SKILL.md', cwd: '/Users/me/work/alpha', ...patch,
+})
+const LATE = entry({ id: 'late', displayName: 'Oubliée', lastRunAt: new Date(NOW - 90 * HOUR).toISOString() })
+
+/** Un Mac de test, en mémoire : ses fichiers, et ce que le panneau en a lu. */
+const mac = (on: On, entries: unknown[], options: { locale?: string; files?: Record<string, string>; beforeWrite?: () => boolean } = {}) => {
+  const files = new Map<string, string>(Object.entries({
+    [`${APP}/config.json`]: `{"locale": "${options.locale ?? 'fr-FR'}", "secret": "never read"}`,
+    [`${STORE}/scheduled-tasks.json`]: JSON.stringify({ scheduledTasks: entries }),
+    [LAYOUT]: JSON.stringify(layout),
+    ...options.files,
+  }))
+  const reads: { path: string; length: number | undefined }[] = []
+  const versions = new Map<string, number>()
+  const isFolder = (path: string) => [...files.keys()].some(name => name.startsWith(`${path}/`))
+  const fileOf = (path: string) => {
+    const content = files.get(path)
+    if (content === undefined) throw new Error(`${path} failed: ENOENT`)
+    return content
+  }
+  mock.env(on, { HOME: '/Users/me' })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) || isFolder(e.path) }))
+  on('fs.stat', (_, e) => {
+    if (e.path === '/etc/localtime') return { value: { kind: 'file', size: 1, mtimeMs: 1, isLink: true, realPath: '/var/db/timezone/zoneinfo/Indian/Mauritius' } }
+    return { value: { kind: 'file', size: fileOf(e.path).length, mtimeMs: 1, isLink: false, version: versions.get(e.path) ?? 1 } }
+  })
+  on('fs.list', (_, e) => {
+    if (!isFolder(e.path ?? '')) throw new Error(`${e.path} failed: ENOENT`)
+    const names = new Set([...files.keys()].filter(name => name.startsWith(`${e.path}/`)).map(name => name.slice((e.path ?? '').length + 1).split('/')[0] ?? ''))
+    return { value: [...names].map(name => {
+      const content = files.get(`${e.path}/${name}`)
+      return { name, kind: content === undefined ? 'dir' : 'file', size: content?.length ?? 0, mtimeMs: content === undefined ? 0 : 1, isLink: false } as const
+    }) }
+  })
+  on('fs.read', (_, e) => {
+    const { offset = 0, length } = e
+    reads.push({ path: e.path, length })
+    return { value: fileOf(e.path).slice(offset, length === undefined ? undefined : offset + length) }
+  })
+  on('fs.write', (_, e) => {
+    if (options.beforeWrite?.()) return { value: { isSet: false, version: 9 } }
+    files.set(e.path, e.text)
+    const version = (versions.get(e.path) ?? 1) + 1
+    versions.set(e.path, version)
+    return { value: { isSet: true, version } }
+  })
+  const saved = () => JSON.parse(files.get(LAYOUT) ?? '{}') as Layout
+  return { files, reads, saved }
+}
 
 test('the pane shows both sources, and says when the cloud fails', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
@@ -146,7 +204,7 @@ test('the pane shows both sources, and says when the cloud fails', async ($, on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
-  on('process.run', () => ({ value: { exitCode: 0, stdout: LOCAL, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  mac(on, [entry(), LATE])
   on('tool.call', () => ({ deny: 'hors ligne' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.settle()
@@ -210,10 +268,10 @@ test('a click on a task opens its runs over the tree, and paused tasks wait for 
   on('ui.scroll', () => ({}))
   const clock = mock.clock(on, { now: NOW })
   const opened: string[] = []
-  const paused = task({ key: 'local:paused', title: 'Endormie', isEnabled: false })
+  mac(on, [entry({ id: 'paused', displayName: 'Endormie', enabled: false })])
   on('process.run', (_, e) => {
-    if (e.argv[0] === '/usr/bin/open') opened.push(e.argv[1] ?? '')
-    return { value: { exitCode: 0, stdout: JSON.stringify({ ...HERE, tasks: [paused], layout, errors: [] }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    opened.push(e.argv.join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   const listed = {
     id: 'trig_1', name: 'Veille', enabled: true, cron_expression: 'CRON_TZ=Indian/Mauritius 0 9 * * *', last_fired_at: '2026-12-28T05:00:00Z',
@@ -242,7 +300,7 @@ test('a click on a task opens its runs over the tree, and paused tasks wait for 
   // L'arbre reste dessiné sous la fiche.
   expect(await ui.find({ key: 'hub' })).toBeDefined()
   await ui.press({ key: 'open' })
-  expect(opened).toEqual(['claude://claude.ai/epitaxy/scheduled/trig_1'])
+  expect(opened).toEqual(['/usr/bin/open claude://claude.ai/epitaxy/scheduled/trig_1'])
   for (const key of ['close', 'veil']) {
     await ui.press({ key })
     expect(await ui.find({ key: 'open' })).toBeUndefined()
@@ -264,8 +322,7 @@ test('a crowded tree still draws, at every width', async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
-  const tasks = Array.from({ length: 120 }, (_, index) => task({ key: `local:t${index}`, title: `Tâche ${index}`, source: index % 2 ? '~/work' : '~/work/alpha' }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ...HERE, tasks, layout, errors: [] }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  mac(on, Array.from({ length: 120 }, (_, index) => entry({ id: `t${index}`, displayName: `Tâche ${index}`, cwd: index % 2 ? '/Users/me/work' : '/Users/me/work/alpha' })))
   on('tool.call', () => ({ deny: 'hors ligne' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.settle()
@@ -286,17 +343,7 @@ test('a new folder shows up empty at once, and an empty folder can be removed', 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
-  let folders = layout.folders
-  on('process.run', (_, e) => {
-    const [, , action, label = '', parent] = e.argv
-    const done = (exitCode: number, stdout: string, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
-    if (action === 'read') return done(0, JSON.stringify({ ...HERE, tasks: [task()], layout: { ...layout, folders }, errors: [] }))
-    if (action === 'add-folder' && label === 'Alpha') return done(1, '', 'existe déjà ici')
-    if (action === 'add-folder') folders = [...folders, { id: 'new', label, parent: parent ?? null }]
-    if (action === 'color') folders = folders.map(folder => (folder.id === label ? { ...folder, color: parent } : folder))
-    if (action === 'remove-folder') folders = folders.filter(folder => folder.id !== label)
-    return done(0, JSON.stringify({ ...layout, folders }))
-  })
+  const { saved } = mac(on, [entry()])
   on('tool.call', () => ({ deny: 'hors ligne' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.settle()
@@ -305,22 +352,22 @@ test('a new folder shows up empty at once, and an empty folder can be removed', 
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: 'Neuf' })).toBeDefined()
   expect(toasts.some(text => text.includes('« Neuf » créé'))).toBe(true)
-  await ui.input({ key: 'new-folder', text: 'Alpha' })
+  await ui.input({ key: 'new-folder', text: 'TRAVAIL' })
   await clock.settle()
   expect(toasts.some(text => text.includes('existe déjà'))).toBe(true)
   await ui.press({ key: 'folder-alpha' })
   expect(await ui.find({ key: 'remove' })).toBeUndefined()
   await ui.press({ key: 'hub' })
   expect(await ui.find({ key: 'color-#d14d41' })).toBeUndefined()
-  await ui.press({ key: 'folder-new' })
+  await ui.press({ key: 'folder-neuf' })
   await ui.press({ key: 'color-#d14d41' })
   await clock.settle()
-  expect(folders.find(folder => folder.id === 'new')?.color).toBe('#d14d41')
-  expect(((await ui.find({ type: 'Box', key: 'heading-new' }))?.props as { borderColor?: string } | undefined)?.borderColor).toBe('#d14d41')
+  expect(saved().folders.find(folder => folder.id === 'neuf')?.color).toBe('#d14d41')
+  expect(((await ui.find({ type: 'Box', key: 'heading-neuf' }))?.props as { borderColor?: string } | undefined)?.borderColor).toBe('#d14d41')
   expect(await ui.find({ key: 'color-auto' })).toBeDefined()
   await ui.press({ key: 'remove' })
   await clock.settle()
-  expect(await ui.find({ key: 'folder-new' })).toBeUndefined()
+  expect(await ui.find({ key: 'folder-neuf' })).toBeUndefined()
   expect(await ui.find({ key: 'folder-alpha' })).toBeDefined()
   await ui.unmount()
 })
@@ -370,6 +417,7 @@ describe('languages', () => {
     expect(zoneOffset('Europe/Paris', NOW)).toBe(60)
     expect(zoneOffset('Europe/Paris', Date.UTC(2026, 6, 1))).toBe(120)
     expect(zoneOffset('Nowhere/Land', NOW)).toBe(null)
+    for (const extra of [1, 29_999, 30_000, 59_999]) expect(zoneOffset('Indian/Mauritius', NOW + extra)).toBe(240)
   })
 })
 
@@ -381,15 +429,7 @@ test('the centre takes the chosen name, and the panel the chosen language', asyn
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
-  let chosen: Partial<Layout> = {}
-  on('process.run', (_, e) => {
-    const [, , action, value = ''] = e.argv
-    if (action === 'hub') chosen = { ...chosen, hub: value || undefined }
-    if (action === 'language') chosen = { ...chosen, language: value === 'auto' ? undefined : value }
-    const saved = { ...layout, ...chosen }
-    const stdout = JSON.stringify(action === 'read' ? { ...HERE, locale: 'en-US', tasks: [task({ title: '' })], layout: saved, errors: [] } : saved)
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
+  const { saved } = mac(on, [entry({ id: '', displayName: '' })], { locale: 'en-US' })
   on('tool.call', () => ({ deny: 'offline' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.settle()
@@ -420,28 +460,28 @@ test('nothing opens or reads before the command, and a closed panel stays closed
   on('command.register', () => ({ value: { command: 'task-tree' } }))
   let isUp = false
   const titles: string[] = []
-  let reads = 0
   on('ui.panes', () => ({ value: isUp ? UP : ([] as never) }))
   on('ui.open', (_, e) => { isUp = true; titles.push(String((e as { title?: string }).title)); return { value: { isPlaced: true } } })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
-  on('process.run', () => { reads += 1; return { value: { exitCode: 0, stdout: LOCAL, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+  const { reads } = mac(on, [entry()])
+  const registry = () => reads.filter(read => read.path.endsWith('scheduled-tasks.json')).length
   on('tool.call', () => ({ deny: 'hors ligne' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(11 * 60_000)
-  expect([titles.length, reads]).toEqual([0, 0])
+  expect([titles.length, reads.length]).toEqual([0, 0])
   await $.command.run({ command: 'task-tree', args: '' } as never)
   await clock.settle()
-  expect(reads).toBe(1)
+  expect(registry()).toBe(1)
   // La première lecture apprend la langue de l'app, et refait le titre.
   expect(titles).toEqual(['My tasks', 'Mes tâches'])
   await clock.advance(5 * 60_000)
-  expect(reads > 1).toBe(true)
+  expect(registry() > 1).toBe(true)
   isUp = false
-  const before = reads
+  const before = reads.length
   await clock.advance(11 * 60_000)
-  expect([titles.length, reads]).toEqual([2, before])
+  expect([titles.length, reads.length]).toEqual([2, before])
 })
 
 test('the first drawing already speaks the language of the last session', async ($, on) => {
@@ -455,5 +495,108 @@ test('the first drawing already speaks the language of the last session', async 
   expect(described).toEqual([CATALOGS.de.command])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: CATALOGS.de.loadingTasks })).toBeDefined()
+  await ui.unmount()
+})
+
+describe('layout', () => {
+  const code = (edit: () => unknown) => {
+    try { edit() } catch (error) { return (error as Error).message }
+    return null
+  }
+  test('gives each new folder its own identifier', () => {
+    const once = addFolder(' Été & co ', null)(layout)
+    expect(once.folders.at(-1)).toEqual({ id: 'ete-co', label: 'Été & co', parent: null })
+    expect(addFolder('Été co', null)(once).folders.at(-1)?.id).toBe('ete-co-2')
+    expect(addFolder('休暇', 'work')(layout).folders.at(-1)).toEqual({ id: 'folder', label: '休暇', parent: 'work' })
+  })
+  test('refuses what would lose a task or a folder', () => {
+    expect(code(() => addFolder('TRAVAIL', null)(layout))).toBe('folder-exists: TRAVAIL')
+    expect(code(() => addFolder('Neuf', 'gone')(layout))).toBe('unknown-folder')
+    expect(code(() => assign('local:a', 'gone')(layout))).toBe('unknown-folder')
+    expect(code(() => removeFolder('alpha')(layout))).toBe('folder-in-use')
+    expect(code(() => removeFolder('gone')(layout))).toBe('unknown-folder')
+  })
+  test('goes back to the automatic color, name and language', () => {
+    expect('color' in (paint('work', null)(layout).folders[0] ?? {})).toBe(false)
+    expect(rename('  Mon   QG ')(layout).hub).toBe('Mon QG')
+    expect('hub' in rename(' ')({ ...layout, hub: 'QG' })).toBe(false)
+    expect('language' in speak('auto')({ ...layout, language: 'de' })).toBe(false)
+  })
+})
+
+test('a session says how its run ended', () => {
+  const base = { sessionId: 'local_1', cliSessionId: 'c1', createdAt: NOW }
+  expect(toSession({ ...base, postTurnSummary: { status_category: 'review_ready', status_detail: 'Fait' } }).run).toEqual({ sessionId: 'local_1', startedAt: NOW, status: 'done', summary: 'Fait' })
+  expect(toSession({ ...base, turnWrapUp: { description: 'Bilan' }, postTurnSummary: { status_category: 'blocked', status_detail: 'x' } }).run.summary).toBe('Bilan')
+  expect(toSession({ ...base, error: 'coupé' }).run).toEqual({ sessionId: 'local_1', startedAt: NOW, status: 'failed', summary: 'coupé' })
+  expect(toSession(base).run.status).toBe('unknown')
+})
+
+test('local runs come from the session files, and only what is needed is read', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  const session = (id: string, createdAt: number, summary: string) => JSON.stringify({
+    sessionId: `local_${id}`, cliSessionId: id, createdAt, padding: 'x'.repeat(50_000), scheduledTaskId: 'a',
+    postTurnSummary: { status_category: 'completed', status_detail: summary },
+  })
+  const { reads } = mac(on, [entry()], { files: {
+    [`${STORE}/local_old.json`]: session('old', NOW - 48 * HOUR, 'Bilan ancien'),
+    [`${STORE}/local_new.json`]: session('new', NOW - HOUR, 'Bilan récent'),
+    [`${STORE}/local_chat.json`]: JSON.stringify({ sessionId: 'local_chat', padding: 'x'.repeat(50_000) }),
+    [`${STORE}/local_broken.json`]: `{"createdAt": 1, "scheduledTaskId": "a", `,
+    '/Users/me/.claude/sessions/12.json': JSON.stringify({ sessionId: 'new', status: 'busy', statusUpdatedAt: NOW - HOUR }),
+    '/Users/me/.claude/sessions/13.json': JSON.stringify({ sessionId: 'old', status: 'busy', statusUpdatedAt: NOW - 24 * HOUR }),
+    '/Users/me/.claude/sessions/12.abc.key': 'private',
+  } })
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'Sessions illisibles : 1' })).toBeDefined()
+  await ui.press({ key: 'task-local:a' })
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: 'Bilan récent' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Bilan ancien' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: `${CATALOGS.fr.run.running}` })).toBeDefined()
+  // Ni les clés, ni la suite des réglages de l'app, ni une conversation ordinaire en entier.
+  expect(reads.some(read => read.path.endsWith('.key'))).toBe(false)
+  expect(reads.filter(read => read.path.endsWith('config.json')).every(read => read.length === 128)).toBe(true)
+  expect(reads.filter(read => read.path.endsWith('local_chat.json')).every(read => read.length !== undefined)).toBe(true)
+  await ui.unmount()
+})
+
+test('a folder is added to the file as it stands now, and an unreadable file is left alone', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  // Une autre session écrit entre la lecture et l'écriture : le premier essai est refusé.
+  let isTaken = false
+  const { files, saved } = mac(on, [entry()], { beforeWrite: () => {
+    if (isTaken) return false
+    isTaken = true
+    files.set(LAYOUT, JSON.stringify({ ...layout, hub: 'Autre' }))
+    return true
+  } })
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.input({ key: 'new-folder', text: 'Neuf' })
+  await clock.settle()
+  expect([saved().hub, saved().folders.at(-1)?.id]).toEqual(['Autre', 'neuf'])
+  files.set(LAYOUT, '{"folders": [')
+  await ui.input({ key: 'new-folder', text: 'Perdu' })
+  await clock.settle()
+  expect(files.get(LAYOUT)).toBe('{"folders": [')
   await ui.unmount()
 })

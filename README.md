@@ -16,7 +16,7 @@ A panel for the Claude desktop app that shows all your scheduled tasks, local an
 
 ## Requirements
 
-- macOS, with `/usr/bin/python3` (it comes with Apple's Command Line Tools: `xcode-select --install`).
+- macOS.
 - The Claude desktop app.
 
 ## Install
@@ -55,11 +55,42 @@ Type `/task-tree` to open the panel. It never opens by itself, and reads nothing
 
 ## Your data
 
-- **What it reads:** the scheduled tasks and session files that the Claude app keeps on your Mac, including the short summary of each task's latest runs, and the list and run logs of your cloud tasks, through your Claude account. It also reads the language and time zone of your computer.
-- **What it runs:** `/usr/bin/python3` to read those files, `/usr/bin/open` to open a task in the Claude app, `/usr/bin/defaults` to find your language, and the `claude` command to know which sessions are running.
-- **What it saves, on your Mac only:** your folders, colors and settings in `~/.claude/task-tree/layout.json`, and the language and latest known runs of your cloud tasks in the plugin storage of Claude Code.
-- **What it sends:** nothing, apart from the requests for your cloud tasks to your own Claude account. There is no tracking, and One Hour Labs receives no data.
-- It never changes or starts your tasks.
+The panel sends none of your data to One Hour Labs or to anyone else, and there is no tracking. It never changes, creates or starts a task.
+
+### What it reads on your Mac
+
+It reads these files only while the panel is open:
+
+| File | Why |
+| - | - |
+| `scheduled-tasks.json` in the Claude app's data folder | The list of your local tasks. |
+| Session files (`local_*.json`) in the same folder | The end of each file tells whether a scheduled task started that session, and the beginning tells when. Only the latest five sessions of each task are then read in full, for their date, outcome and short summary. |
+| `~/.claude/scheduled-tasks/` | The description of each local task. |
+| The numbered `.json` files in `~/.claude/sessions/` | Which sessions are running now. The key files in that folder are never read. |
+| The first 128 bytes of the app's `config.json` | The language of the app. The rest of the file is never read. |
+| The target of `/etc/localtime` | Your time zone. |
+
+### What it asks your Claude account
+
+It calls one tool by itself, `RemoteTrigger`, the tool of Claude Code for cloud tasks, and only with the two actions that read:
+
+- `list`, to list your cloud tasks: when the panel opens, every five minutes while it stays open, and when you click "Refresh".
+- `get_run_log`, to read the latest runs of a cloud task: when you open its details.
+
+These requests hold a page number or the identifier of a cloud session, and nothing read from your files. This is the only network access, and it goes to your own Claude account.
+
+### What it runs
+
+One program, `/usr/bin/open`, and only when you click "Open the task" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved, and nothing received from the network is run.
+
+### What it saves
+
+- Your folders, colors and settings, in `~/.claude/task-tree/layout.json`.
+- The language and the latest known runs of your cloud tasks, in the plugin storage of Claude Code.
+
+### What it adds to Claude Code
+
+The `/task-tree` command, and the hook that answers it by opening the panel. The hook sees no other command, and the panel sees neither your prompts nor the tools Claude uses.
 
 ## Limits
 
@@ -72,11 +103,11 @@ Type `/task-tree` to open the panel. It never opens by itself, and reads nothing
 | What you see | What to do |
 | - | - |
 | `/task-tree` is unknown | Start a new session. If it is still unknown, run `claude plugin list` in a terminal and check that `task-tree` is there and enabled. |
-| "Local tasks could not be read" | Run `/usr/bin/python3 --version` in a terminal. If it fails, install Apple's Command Line Tools with `xcode-select --install`. |
+| "Local tasks could not be read" | The message ends with the reason. If it mentions JSON, `~/.claude/task-tree/layout.json` may be damaged: rename it to start over. Otherwise, update the panel, then [open an issue](https://github.com/onehour-labs/task-tree/issues). |
 | "Claude app data not found on this computer" | Open the Claude desktop app at least once on this Mac, with the same user account. |
 | "Cloud tasks could not be read" | Check that you are online and signed in to Claude, then click "Refresh". The last known tasks stay on screen in the meantime. |
 | A task is marked as missed | Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
-| A local task never shows as running | The panel needs the `claude` command, in your `PATH` or in `~/.local/bin`. |
+| A local task does not show as running | Click "Refresh": the panel reads your tasks every five minutes. |
 | A task is missing | Paused and finished tasks are hidden: use the buttons at the top of the panel. |
 | You want to start your folders over | Close the panel, then rename `~/.claude/task-tree/layout.json`. Your tasks are not affected. |
 

@@ -6,7 +6,10 @@ import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import type { ColorName, Messages } from './i18n'
 import { taskIcon } from './icon'
+import { EMPTY_LAYOUT, addFolder, assign, editLayout, paint, removeFolder, rename, speak } from './layout'
+import type { Edit } from './layout'
 import { runLink, taskLink } from './links'
+import { readLocal } from './local'
 import { mergeRuns, parseLog } from './log'
 import { layMap, shortTitle } from './map'
 import type { Area, Bend } from './map'
@@ -28,7 +31,6 @@ const VEIL = '#00000059'
 const REFRESH_EVERY = 5 * 60_000
 const MAX_PAGES = 20
 
-const EMPTY_LAYOUT: Layout = { folders: [], assignments: {}, sources: {} }
 const EMPTY: Snapshot = { tasks: [], layout: EMPTY_LAYOUT, readAt: null, isLoading: true, errors: [], locale: null, zone: null, offsetMinutes: 0 }
 
 const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
@@ -42,12 +44,6 @@ const RUN_GLYPH: Record<RunStatus, string> = { done: '✓', running: '▶', bloc
 const RUN_TONE: Partial<Record<RunStatus, 'success' | 'warning' | 'error'>> = { done: 'success', running: 'success', blocked: 'warning', failed: 'error' }
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
-
-const runScript = async ($: EngineInterface, args: string[]) => {
-  const { exitCode, stdout, stderr } = await $.process.run(['/usr/bin/python3', `${$.plugin.root}/scripts/collect.py`, ...args], { timeoutMs: 60_000 })
-  if (exitCode !== 0) throw new Error(stderr.trim().split('\n').pop() || `exit-code: ${exitCode}`)
-  return JSON.parse(stdout) as unknown
-}
 
 const readCloud = async ($: EngineInterface, now: number): Promise<Task[]> => {
   const tasks: Task[] = []
@@ -156,7 +152,7 @@ const refresh = async ($: EngineInterface) => {
   await update($, snapshot, state => ({ ...state, isLoading: true }))
   const now = await $.clock.now()
   const [local, cloud] = await Promise.allSettled([
-    runScript($, ['read']) as Promise<Pick<Snapshot, 'tasks' | 'layout' | 'locale' | 'zone' | 'offsetMinutes'> & { errors: string[] }>,
+    readLocal($, now),
     readCloud($, now).then(tasks => rememberFires($, tasks)),
   ])
   await update($, snapshot, state => ({
@@ -180,9 +176,9 @@ const refresh = async ($: EngineInterface) => {
   await rememberLanguage($)
 }
 
-const saveLayout = async ($: EngineInterface, args: string[]): Promise<Layout | null> => {
+const saveLayout = async ($: EngineInterface, edit: Edit): Promise<Layout | null> => {
   try {
-    const layout = (await runScript($, args)) as Layout
+    const layout = await editLayout($, edit)
     await update($, snapshot, state => ({ ...state, layout }))
     return layout
   } catch (error) {
@@ -193,16 +189,16 @@ const saveLayout = async ($: EngineInterface, args: string[]): Promise<Layout | 
 }
 
 /** Crée un dossier, le dit, et l'amène à l'écran : le champ est en bas, l'arbre bien plus haut. */
-const addFolder = async ($: EngineInterface, label: string, parent: string | null) => {
-  const layout = await saveLayout($, ['add-folder', label, ...(parent === null ? [] : [parent])])
+const createFolder = async ($: EngineInterface, label: string, parent: string | null) => {
+  const layout = await saveLayout($, addFolder(label, parent))
   const created = layout?.folders.at(-1)
   if (!created) return
   $.ui.toast((await messages($)).folder.created(created.label))
   await $.ui.scroll({ in: PANE, to: { key: `folder-${created.id}` }, block: 'center' }).catch(() => undefined)
 }
 
-const removeFolder = async ($: EngineInterface, folder: Folder) => {
-  if (await saveLayout($, ['remove-folder', folder.id])) await change($, { focus: folder.parent })
+const dropFolder = async ($: EngineInterface, folder: Folder) => {
+  if (await saveLayout($, removeFolder(folder.id))) await change($, { focus: folder.parent })
 }
 
 export const register: Register = on => {
@@ -287,7 +283,7 @@ export const register: Register = on => {
       )
     }
 
-    const at = ({ x, y, w, h }: Area) => ({ position: 'absolute', left: x, top: y, width: w, height: h }) as const
+    const at = (area: Area) => ({ position: 'absolute', left: area.x, top: area.y, width: area.w, height: area.h }) as const
 
     /** Un cadre arrondi plus grand que la zone, dont seul un angle dépasse. */
     const bend = (one: Bend) => {
@@ -402,7 +398,7 @@ export const register: Register = on => {
           options={options}
           value={place}
           onSelect={value => {
-            if (value !== UNSORTED) void saveLayout($, ['assign', one.key, value])
+            if (value !== UNSORTED) void saveLayout($, assign(one.key, value))
           }}
         />
       )
@@ -495,7 +491,7 @@ export const register: Register = on => {
       <Box alignItems="center" flexWrap="wrap" gap="xs">
         <Text dimColor>{m.folder.color}</Text>
         {PALETTE.map(({ value, name }) => (
-          <Button key={`color-${value}`} plain label={value === folder.color ? m.folder.currentColor(m.colors[name]) : m.colors[name]} onPress={() => saveLayout($, ['color', folder.id, value])}>
+          <Button key={`color-${value}`} plain label={value === folder.color ? m.folder.currentColor(m.colors[name]) : m.colors[name]} onPress={() => saveLayout($, paint(folder.id, value))}>
             <Box
               key={`swatch-${value}`} width={3} height={1.2} padding={0} borderStyle="bold" backgroundColor={value}
               borderColor={value === folder.color ? 'text' : value} hover={{ borderColor: 'text' }}
@@ -503,7 +499,7 @@ export const register: Register = on => {
           </Button>
         ))}
         {folder.color !== undefined && (
-          <Button key="color-auto" plain dimColor label={folder.parent === null ? m.folder.autoColor : m.folder.parentColor} onPress={() => saveLayout($, ['color', folder.id, 'auto'])} />
+          <Button key="color-auto" plain dimColor label={folder.parent === null ? m.folder.autoColor : m.folder.parentColor} onPress={() => saveLayout($, paint(folder.id, null))} />
         )}
       </Box>
     )
@@ -517,7 +513,7 @@ export const register: Register = on => {
           placeholder={m.folder.name}
           submitLabel={m.folder.submit}
           onSubmit={value => {
-            if (value.trim() !== '') void addFolder($, value.trim(), focused && focused.folder.id !== UNSORTED ? focused.folder.id : null)
+            if (value.trim() !== '') void createFolder($, value.trim(), focused && focused.folder.id !== UNSORTED ? focused.folder.id : null)
           }}
         />
       )
@@ -528,13 +524,13 @@ export const register: Register = on => {
       const { Input, Select } = $.ui.resolve(e)
       return (
         <Box flexWrap="wrap" alignItems="center" gap="md">
-          <Input key="hub-name" label={m.settings.hub} placeholder={m.hub} value={layout.hub ?? ''} submitLabel={m.settings.hubSubmit} onSubmit={value => void saveLayout($, ['hub', value])} />
+          <Input key="hub-name" label={m.settings.hub} placeholder={m.hub} value={layout.hub ?? ''} submitLabel={m.settings.hubSubmit} onSubmit={value => void saveLayout($, rename(value))} />
           <Select
             key="language"
             label={m.settings.language}
             options={[{ value: 'auto', label: m.settings.auto }, ...LANGUAGES.map(code => ({ value: code, label: CATALOGS[code].name }))]}
             value={layout.language ?? 'auto'}
-            onSelect={value => void saveLayout($, ['language', value]).then(() => rememberLanguage($))}
+            onSelect={value => void saveLayout($, speak(value)).then(() => rememberLanguage($))}
           />
         </Box>
       )
@@ -579,7 +575,7 @@ export const register: Register = on => {
             <Text dimColor>{state.readAt ? `, ${m.summary.readAt(relative(state.readAt, now, m))}` : ''}</Text>
           </Text>
           <Box gap="xs" flexWrap="wrap">
-            {isEmpty && focused && <Button key="remove" label={m.actions.removeFolder} onPress={() => removeFolder($, focused.folder)} />}
+            {isEmpty && focused && <Button key="remove" label={m.actions.removeFolder} onPress={() => dropFolder($, focused.folder)} />}
             {focused && <Button key="back" label={m.actions.showAll} onPress={() => change($, { focus: null })} />}
             {pausedCount > 0 && (
               <Button key="paused" label={showPaused ? m.actions.hidePaused : m.actions.showPaused(pausedCount)} onPress={() => change($, { showPaused: !showPaused })} />
