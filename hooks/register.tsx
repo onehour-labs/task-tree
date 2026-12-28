@@ -111,11 +111,14 @@ const messages = async ($: EngineInterface): Promise<Messages> => {
   return CATALOGS[languageOf(layout.language, locale)]
 }
 
-/** Avant la première lecture, la langue de la dernière session. */
-const lastMessages = async ($: EngineInterface): Promise<Messages> => {
+/** Avant la première lecture, reprend la langue de la dernière session. */
+const recallLanguage = async ($: EngineInterface) => {
   const saved = await $.store.get('language').catch(() => null)
-  return CATALOGS[languageOf(typeof saved === 'string' ? saved : null, null)]
+  if (typeof saved === 'string') await update($, snapshot, state => ({ ...state, locale: state.locale ?? saved }))
 }
+
+/** Le panneau ne s'ouvre que sur demande : fermé, rien n'est lu et rien ne le rouvre. */
+const isOpen = async ($: EngineInterface) => (await $.ui.panes()).some(pane => pane.id === PANE)
 
 /** Garde la langue pour la prochaine session, et refait le titre du panneau si elle change. */
 const rememberLanguage = async ($: EngineInterface) => {
@@ -124,7 +127,7 @@ const rememberLanguage = async ($: EngineInterface) => {
   const language = languageOf(layout.language, locale)
   if ((await $.store.get('language')) === language) return
   await $.store.set('language', language)
-  await $.ui.open({ id: PANE, title: CATALOGS[language].title })
+  if (await isOpen($)) await $.ui.open({ id: PANE, title: CATALOGS[language].title })
 }
 
 const change = ($: EngineInterface, patch: Partial<View>) => update($, view, current => ({ ...current, ...patch }))
@@ -205,11 +208,14 @@ const removeFolder = async ($: EngineInterface, folder: Folder) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    const m = await lastMessages($)
-    await $.command.register({ name: 'task-tree', description: m.command })
-    void $.ui.open({ id: PANE, title: m.title })
-    void refresh($)
-    $.clock.every(REFRESH_EVERY, () => void refresh($))
+    const refreshIfOpen = async () => {
+      if (await isOpen($)) await refresh($)
+    }
+    await recallLanguage($)
+    await $.command.register({ name: 'task-tree', description: (await messages($)).command })
+    // Le module peut se recharger alors que le panneau est resté ouvert.
+    void refreshIfOpen()
+    $.clock.every(REFRESH_EVERY, () => void refreshIfOpen())
     return started
   })
 

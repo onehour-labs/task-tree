@@ -134,11 +134,14 @@ const PANE = {
   props: { title: 'Mes tâches', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
 } as const
 
+/** Le panneau, déjà ouvert. */
+const UP = [{ id: 'task-tree', title: '', isShown: true, isFocused: false, isPlaced: true }] as never
 const HERE = { locale: 'fr-FR', zone: 'Indian/Mauritius', offsetMinutes: 240 }
 const LOCAL = JSON.stringify({ ...HERE, tasks: [task(), task({ key: 'local:late', title: 'Oubliée', lastRunAt: NOW - 90 * HOUR })], layout, errors: [] })
 
 test('the pane shows both sources, and says when the cloud fails', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
@@ -200,6 +203,7 @@ describe('runs', () => {
 
 test('a click on a task opens its runs over the tree, and paused tasks wait for their button', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
@@ -255,6 +259,7 @@ test('a click on a task opens its runs over the tree, and paused tasks wait for 
 
 test('a crowded tree still draws, at every width', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   mock.store(on)
@@ -273,6 +278,7 @@ test('a crowded tree still draws, at every width', async ($, on) => {
 
 test('a new folder shows up empty at once, and an empty folder can be removed', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.scroll', () => ({}))
   const toasts: string[] = []
@@ -369,6 +375,7 @@ describe('languages', () => {
 
 test('the centre takes the chosen name, and the panel the chosen language', async ($, on) => {
   on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
   const titles: string[] = []
   on('ui.open', (_, e) => { titles.push(String((e as { title?: string }).title)); return { value: { isPlaced: true } } })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -406,5 +413,47 @@ test('the centre takes the chosen name, and the panel the chosen language', asyn
   await ui.input({ key: 'hub-name', text: '' })
   await clock.settle()
   expect(await says('My Agents')).toBe(true)
+  await ui.unmount()
+})
+
+test('nothing opens or reads before the command, and a closed panel stays closed', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  let isUp = false
+  const titles: string[] = []
+  let reads = 0
+  on('ui.panes', () => ({ value: isUp ? UP : ([] as never) }))
+  on('ui.open', (_, e) => { isUp = true; titles.push(String((e as { title?: string }).title)); return { value: { isPlaced: true } } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  on('process.run', () => { reads += 1; return { value: { exitCode: 0, stdout: LOCAL, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(11 * 60_000)
+  expect([titles.length, reads]).toEqual([0, 0])
+  await $.command.run({ command: 'task-tree', args: '' } as never)
+  await clock.settle()
+  expect(reads).toBe(1)
+  // La première lecture apprend la langue de l'app, et refait le titre.
+  expect(titles).toEqual(['My tasks', 'Mes tâches'])
+  await clock.advance(5 * 60_000)
+  expect(reads > 1).toBe(true)
+  isUp = false
+  const before = reads
+  await clock.advance(11 * 60_000)
+  expect([titles.length, reads]).toEqual([2, before])
+})
+
+test('the first drawing already speaks the language of the last session', async ($, on) => {
+  const described: string[] = []
+  on('command.register', (_, e) => { described.push(String((e as { description?: string }).description)); return { value: { command: 'task-tree' } } })
+  on('ui.panes', () => ({ value: [] as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  mock.store(on, { language: 'de' })
+  mock.clock(on, { now: NOW })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(described).toEqual([CATALOGS.de.command])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: CATALOGS.de.loadingTasks })).toBeDefined()
   await ui.unmount()
 })

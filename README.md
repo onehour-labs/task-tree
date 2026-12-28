@@ -35,7 +35,7 @@ In the desktop app: click + next to the prompt box, then Plugins, Add marketplac
 
 ## Use
 
-The panel opens with each session. Type `/task-tree` to open it again after closing it.
+Type `/task-tree` to open the panel. It never opens by itself, and reads nothing while it is closed.
 
 - Click a folder to see it alone, and to change its color.
 - Click a task to see its details, then use "Move to" to put it in a folder.
@@ -68,3 +68,7 @@ claude plugin validate .
 ```
 
 All interface texts live in `hooks/i18n.ts`. To add a language, add a catalog there: type checking reports any missing text.
+
+## License
+
+[MIT](LICENSE)
