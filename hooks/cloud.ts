@@ -18,7 +18,8 @@ export const zoneOffset = (zone: string | null, now: number): number | null => {
     }).formatToParts(new Date(now))
     const get = (type: string) => Number(parts.find(part => part.type === type)?.value)
     const local = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'))
-    return Math.round((local - now) / 60_000)
+    // Les secondes ne sont pas dans `local` : sans les retirer aussi de `now`, l'écart perd une minute.
+    return local / 60_000 - Math.floor(now / 60_000)
   } catch {
     return null
   }
