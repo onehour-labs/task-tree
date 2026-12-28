@@ -69,6 +69,7 @@ It reads these files only while the panel is open:
 | The numbered `.json` files in `~/.claude/sessions/` | Which sessions are running now. The key files in that folder are never read. |
 | The first 128 bytes of the app's `config.json` | The language of the app. The rest of the file is never read. |
 | The target of `/etc/localtime` | Your time zone. |
+| `~/.claude/task-tree/layout.json` | The folders saved by version 0.3 and earlier, taken over until your first change. The file itself is never changed. |
 
 ### What it asks your Claude account
 
@@ -81,12 +82,13 @@ These requests hold a page number or the identifier of a cloud session, and noth
 
 ### What it runs
 
-One program, `/usr/bin/open`, and only when you click "Open the task" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved, and nothing received from the network is run.
+One program, `/usr/bin/open`, and only when you click "Open the task" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved. For a cloud task, that identifier comes from your Claude account, and it is the only thing from the network that reaches the program.
 
 ### What it saves
 
-- Your folders, colors and settings, in `~/.claude/task-tree/layout.json`.
-- The language and the latest known runs of your cloud tasks, in the plugin storage of Claude Code.
+It writes no file of its own. Your folders, colors and settings, the language, and the latest known runs of your cloud tasks are kept in the plugin storage of Claude Code, on your Mac, under `~/.claude/plugins/store/`.
+
+Claude Code deletes this storage when no session has used it for [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) days. The panel uses it each time a session starts, so it stays as long as the plugin is enabled and you use Claude Code.
 
 ### What it adds to Claude Code
 
@@ -103,13 +105,13 @@ The `/task-tree` command, and the hook that answers it by opening the panel. The
 | What you see | What to do |
 | - | - |
 | `/task-tree` is unknown | Start a new session. If it is still unknown, run `claude plugin list` in a terminal and check that `task-tree` is there and enabled. |
-| "Local tasks could not be read" | The message ends with the reason. If it mentions JSON, `~/.claude/task-tree/layout.json` may be damaged: rename it to start over. Otherwise, update the panel, then [open an issue](https://github.com/onehour-labs/task-tree/issues). |
+| "Local tasks could not be read" | The message ends with the reason. If you used version 0.3 or earlier and it mentions JSON, `~/.claude/task-tree/layout.json` may be damaged: rename it. Otherwise, update the panel, then [open an issue](https://github.com/onehour-labs/task-tree/issues). |
 | "Claude app data not found on this computer" | Open the Claude desktop app at least once on this Mac, with the same user account. |
 | "Cloud tasks could not be read" | Check that you are online and signed in to Claude, then click "Refresh". The last known tasks stay on screen in the meantime. |
 | A task is marked as missed | Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
 | A local task does not show as running | Click "Refresh": the panel reads your tasks every five minutes. |
 | A task is missing | Paused and finished tasks are hidden: use the buttons at the top of the panel. |
-| You want to start your folders over | Close the panel, then rename `~/.claude/task-tree/layout.json`. Your tasks are not affected. |
+| A folder cannot be removed | Click the folder: "Delete this empty folder" only appears once its tasks and subfolders are gone. |
 
 To get the latest version:
 

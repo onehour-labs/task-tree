@@ -1,16 +1,17 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderElement } from 'claude-code'
+import type { EngineInterface, FsEntry, Register, RenderElement } from 'claude-code'
 
 import type { Failure, Folder, Layout, Origin, Report, Run, RunStatus, Snapshot, Task, View } from '../types'
 import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import type { ColorName, Messages } from './i18n'
 import { taskIcon } from './icon'
-import { EMPTY_LAYOUT, addFolder, assign, editLayout, paint, removeFolder, rename, speak } from './layout'
+import { EMPTY_LAYOUT, addFolder, assign, paint, removeFolder, rename, speak } from './layout'
 import type { Edit } from './layout'
 import { runLink, taskLink } from './links'
-import { readLocal } from './local'
-import { mergeRuns, parseLog } from './log'
+import { busyId, createdAtOf, descriptionOf, localeOf, ownerOf, parseRegistry, toLocalTask, toSession } from './local'
+import type { Json, Session } from './local'
+import { MAX_RUNS, mergeRuns, parseLog } from './log'
 import { layMap, shortTitle } from './map'
 import type { Area, Bend } from './map'
 import {
@@ -44,6 +45,145 @@ const RUN_GLYPH: Record<RunStatus, string> = { done: '✓', running: '▶', bloc
 const RUN_TONE: Partial<Record<RunStatus, 'success' | 'warning' | 'error'>> = { done: 'success', running: 'success', blocked: 'warning', failed: 'error' }
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+/** L'app écrit l'identifiant de la tâche dans les derniers Kio du fichier, et la date de création au début. */
+const TAIL = 32_768
+const HEAD = 4_096
+const BATCH = 24
+const MAX_TRIES = 5
+
+type SessionFile = { path: string; stamp: string; size: number }
+type Owner = { stamp: string; task: string | null; createdAt: number }
+type LocalRead = Pick<Snapshot, 'tasks' | 'layout' | 'locale' | 'zone' | 'offsetMinutes'> & { errors: string[] }
+
+/** Les fichiers de session sont lourds et changent peu : seuls les nouveaux ou les modifiés sont relus. */
+const owners = new Map<string, Owner>()
+const sessions = new Map<string, { stamp: string; session: Session }>()
+
+const inBatches = async <In, Out>(items: readonly In[], work: (item: In) => Promise<Out>): Promise<PromiseSettledResult<Out>[]> => {
+  const done: PromiseSettledResult<Out>[] = []
+  for (let from = 0; from < items.length; from += BATCH) {
+    done.push(...(await Promise.allSettled(items.slice(from, from + BATCH).map(work))))
+  }
+  return done
+}
+
+const readHome = async ($: EngineInterface): Promise<string> => {
+  const home = await $.env.get('HOME')
+  if (!home) throw new Error('app-not-found')
+  return home
+}
+
+const readOwner = async ($: EngineInterface, { path, stamp, size }: SessionFile): Promise<Owner> => {
+  const known = owners.get(path)
+  // Une session garde sa tâche ; une session sans tâche peut encore être en cours d'écriture.
+  if (known && (known.task !== null || known.stamp === stamp)) return known
+  const task = ownerOf(await $.fs.read(path, { offset: Math.max(0, size - TAIL), length: TAIL }))
+  const found = { stamp, task, createdAt: task === null ? 0 : createdAtOf(await $.fs.read(path, { offset: 0, length: HEAD })) }
+  owners.set(path, found)
+  return found
+}
+
+const readSession = async ($: EngineInterface, { path, stamp }: SessionFile): Promise<Session> => {
+  const known = sessions.get(path)
+  if (known?.stamp === stamp) return known.session
+  const session = toSession(JSON.parse(await $.fs.read(path)) as Json)
+  sessions.set(path, { stamp, session })
+  return session
+}
+
+/** Dernières sessions de chaque tâche, la plus récente d'abord. */
+const readRuns = async ($: EngineInterface, files: readonly SessionFile[], errors: string[]): Promise<Map<string, Session[]>> => {
+  const byTask = new Map<string, { file: SessionFile; createdAt: number }[]>()
+  let unreadable = 0
+  const found = await inBatches(files, async file => ({ file, owner: await readOwner($, file) }))
+  for (const answer of found) {
+    if (answer.status === 'rejected') {
+      unreadable += 1
+      continue
+    }
+    const { file, owner: { task, createdAt } } = answer.value
+    if (task !== null) byTask.set(task, [...(byTask.get(task) ?? []), { file, createdAt }])
+  }
+  const runs = new Map<string, Session[]>()
+  for (const [task, all] of byTask) {
+    const latest = all.sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_RUNS)
+    const read = await inBatches(latest, ({ file }) => readSession($, file))
+    unreadable += read.filter(answer => answer.status === 'rejected').length
+    runs.set(task, read.flatMap(answer => (answer.status === 'fulfilled' ? [answer.value] : [])))
+  }
+  if (unreadable > 0) errors.push(`sessions-unreadable: ${unreadable}`)
+  return runs
+}
+
+const readBusy = async ($: EngineInterface, home: string, now: number): Promise<Set<string>> => {
+  const folder = `${home}/.claude/sessions`
+  const entries = await $.fs.list(folder).catch(() => [] as FsEntry[])
+  const states = await inBatches(entries.filter(entry => /^\d+\.json$/.test(entry.name)), async entry => busyId(await $.fs.read(`${folder}/${entry.name}`), now))
+  return new Set(states.flatMap(state => (state.status === 'fulfilled' && state.value !== null ? [state.value] : [])))
+}
+
+/** Dossiers de sessions de l'app : un par compte et organisation. */
+const listStores = async ($: EngineInterface, root: string): Promise<{ path: string; entries: FsEntry[] }[]> => {
+  if (!(await $.fs.exists(root))) return []
+  const stores: { path: string; entries: FsEntry[] }[] = []
+  for (const account of (await $.fs.list(root)).filter(entry => entry.kind === 'dir')) {
+    for (const organization of (await $.fs.list(`${root}/${account.name}`)).filter(entry => entry.kind === 'dir')) {
+      const path = `${root}/${account.name}/${organization.name}`
+      stores.push({ path, entries: await $.fs.list(path) })
+    }
+  }
+  return stores
+}
+
+/** Rangement enregistré ; avant la première modification, celui du fichier des versions 0.3 et antérieures. */
+const openLayout = async ($: EngineInterface): Promise<{ layout: Layout; version: number }> => {
+  const { value, version } = await $.store.get('layout', { isVersioned: true })
+  if (value !== undefined) return { layout: { ...EMPTY_LAYOUT, ...(value as Partial<Layout>) }, version }
+  const old = `${await readHome($)}/.claude/task-tree/layout.json`
+  if (!(await $.fs.exists(old))) return { layout: EMPTY_LAYOUT, version }
+  return { layout: { ...EMPTY_LAYOUT, ...(JSON.parse(await $.fs.read(old)) as Partial<Layout>) }, version }
+}
+
+/** Applique la modification au rangement tel qu'il est maintenant : d'autres sessions peuvent l'avoir changé. */
+const editLayout = async ($: EngineInterface, edit: Edit): Promise<Layout> => {
+  for (let tries = 0; tries < MAX_TRIES; tries += 1) {
+    const { layout, version } = await openLayout($)
+    const edited = edit(layout)
+    if ((await $.store.set('layout', edited, { ifVersion: version })).isSet) return edited
+  }
+  throw new Error('layout-busy')
+}
+
+/** Lit les tâches planifiées que l'app garde sur ce Mac. Rien n'y est jamais écrit. */
+const readLocal = async ($: EngineInterface, now: number): Promise<LocalRead> => {
+  const errors: string[] = []
+  const home = await readHome($)
+  const app = `${home}/Library/Application Support/Claude`
+  const stores = await listStores($, `${app}/claude-code-sessions`)
+  // Sans registre, il n'y a simplement pas de tâche locale ; sans le dossier de l'app, il y a un problème.
+  if (stores.length === 0 && !(await $.fs.exists(app))) errors.push('app-not-found')
+  const registries = stores.filter(store => store.entries.some(entry => entry.name === 'scheduled-tasks.json'))
+  const files = registries.length === 0 ? [] : stores.flatMap(({ path, entries }) =>
+    entries.filter(entry => /^local_.*\.json$/.test(entry.name)).map(entry => ({ path: `${path}/${entry.name}`, stamp: `${entry.mtimeMs}:${entry.size}`, size: entry.size })))
+
+  const [{ layout }, busy, runs] = await Promise.all([openLayout($), readBusy($, home, now), readRuns($, files, errors)])
+  // Le reste des réglages de l'app ne regarde pas le panneau : seul le début du fichier est lu.
+  const locale = localeOf(await $.fs.read(`${app}/config.json`, { offset: 0, length: 128 }).catch(() => ''))
+  // Le nom du fuseau date juste malgré l'heure d'été.
+  const clock = await $.fs.stat('/etc/localtime', { resolve: true }).catch(() => null)
+  const zone = clock?.realPath?.split('/zoneinfo/')[1] ?? null
+  const offsetMinutes = (zone === null ? null : zoneOffset(zone, now)) ?? -new Date(now).getTimezoneOffset()
+
+  const tasks: Task[] = []
+  for (const { path } of registries) {
+    for (const entry of parseRegistry(await $.fs.read(`${path}/scheduled-tasks.json`))) {
+      const head = entry.filePath === '' ? '' : await $.fs.read(entry.filePath, { offset: 0, length: HEAD }).catch(() => '')
+      tasks.push(toLocalTask(entry, { home, offsetMinutes, busy, sessions: runs.get(entry.id) ?? [], description: descriptionOf(head) }))
+    }
+  }
+  return { tasks, layout, errors, locale, zone, offsetMinutes }
+}
 
 const readCloud = async ($: EngineInterface, now: number): Promise<Task[]> => {
   const tasks: Task[] = []

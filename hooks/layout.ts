@@ -1,9 +1,6 @@
-import type { EngineInterface } from 'claude-code'
-
 import type { Folder, Layout } from '../types'
 
 const MAX_HUB = 40
-const MAX_TRIES = 5
 export const EMPTY_LAYOUT: Layout = { folders: [], assignments: {}, sources: {} }
 
 /** Une modification du rangement. Elle échoue avec un code, traduit à l'affichage. */
@@ -56,36 +53,3 @@ export const rename = (name: string): Edit => ({ hub: _, ...layout }) => {
 
 /** `auto` revient à la langue de l'app. */
 export const speak = (code: string): Edit => ({ language: _, ...layout }) => (code === 'auto' ? layout : { ...layout, language: code })
-
-async function locate($: EngineInterface) {
-  const home = await $.env.get('HOME')
-  if (!home) throw new Error('app-not-found')
-  return `${home}/.claude/task-tree/layout.json`
-}
-
-async function open($: EngineInterface, path: string): Promise<{ layout: Layout; version: number | undefined }> {
-  if (!(await $.fs.exists(path))) return { layout: EMPTY_LAYOUT, version: 0 }
-  // La version est prise avant la lecture : un changement entre les deux fait échouer l'écriture, jamais l'inverse.
-  const { version } = await $.fs.stat(path)
-  return { layout: { ...EMPTY_LAYOUT, ...(JSON.parse(await $.fs.read(path)) as Partial<Layout>) }, version }
-}
-
-export async function loadLayout($: EngineInterface): Promise<Layout> {
-  return (await open($, await locate($))).layout
-}
-
-/** Applique la modification au fichier tel qu'il est maintenant : d'autres sessions peuvent l'avoir changé. */
-export async function editLayout($: EngineInterface, edit: Edit): Promise<Layout> {
-  const path = await locate($)
-  for (let tries = 0; tries < MAX_TRIES; tries += 1) {
-    const { layout, version } = await open($, path)
-    const edited = edit(layout)
-    const content = `${JSON.stringify(edited, null, 2)}\n`
-    if (version === undefined) {
-      await $.fs.write(path, content)
-      return edited
-    }
-    if ((await $.fs.write(path, content, { ifVersion: version })).isSet) return edited
-  }
-  throw new Error('layout-busy')
-}
