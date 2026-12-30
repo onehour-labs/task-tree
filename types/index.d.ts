@@ -31,6 +31,8 @@ export type Task = {
   isEnabled: boolean
   isReminder: boolean
   createdAt: number | null
+  /** Dernier changement d'horaire ou remise en marche, sur le Mac : rien n'était attendu avant. */
+  rescheduledAt: number | null
   lastRunAt: number | null
   nextRunAt: number | null
   /** Dernières exécutions connues, la plus récente d'abord ; sans bilan pour le cloud. */
@@ -52,6 +54,8 @@ export type Layout = {
   sources: Record<string, string>
   /** Nom affiché au centre ; absent, celui de la langue. */
   hub?: string
+  /** Passages manqués jugés normaux : heure prévue du dernier, par tâche. */
+  excused?: Record<string, number>
   /** Tâches cachées de l'arbre, par clé. */
   hidden?: string[]
   /** Langue choisie ; absente, celle de l'app. */

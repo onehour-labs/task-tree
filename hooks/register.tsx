@@ -6,16 +6,16 @@ import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import type { ColorName, Messages } from './i18n'
 import { taskIcon, toolIcon } from './icon'
-import { EMPTY_LAYOUT, addFolder, assign, conceal, paint, removeFolder, rename, speak } from './layout'
+import { EMPTY_LAYOUT, addFolder, assign, conceal, excuse, paint, removeFolder, rename, speak } from './layout'
 import type { Edit } from './layout'
 import { runLink, taskLink } from './links'
 import { createdAtOf, descriptionOf, liveOf, localeOf, ownerOf, parseRegistry, toLocalTask, toSession } from './local'
 import type { Json, Live, Session } from './local'
 import { MAX_RUNS, mergeRuns, parseLog } from './log'
-import { layMap, shortTitle } from './map'
+import { layMap, shortTitle, TOOL_WIDTH } from './map'
 import type { Area, Card, Wire } from './map'
 import {
-  UNSORTED, allTasks, buildTree, describeCron, exactly, findNode, folderOf, formatDate, nextRun, pendingRun, progressOf, prune, relative, statusOf,
+  UNSORTED, allTasks, buildTree, describeCron, exactly, findNode, folderOf, formatDate, missedRun, nextRun, pendingRun, progressOf, prune, relative, statusOf,
 } from './model'
 import type { Node, Status } from './model'
 import { drawings } from './wires'
@@ -40,7 +40,7 @@ const MAX_PAGES = 20
 
 const EMPTY: Snapshot = { tasks: [], layout: EMPTY_LAYOUT, readAt: null, isLoading: true, errors: [], locale: null, zone: null, offsetMinutes: 0 }
 
-const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
+const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-4' })
 const view = atom({ plugin: 'task-tree', key: 'view' } as const, { focus: null, selected: null, top: 0, showDone: false, showPaused: false, showHidden: false, showSettings: false } as View, { shape: 'view-5' })
 const reports = atom({ plugin: 'task-tree', key: 'reports' } as const, {} as Record<string, Report>, { shape: 'reports-2' })
 /** Dernière minute dessinée : la changer redessine le panneau, et ses durées restent justes. */
@@ -401,12 +401,15 @@ export const register: Register = on => {
 
     const everything = buildTree(state.tasks.map(one => ({ ...one, title: titleOf(one) })), layout, m.unsorted)
     const concealed = new Set(layout.hidden ?? [])
+    const excusedOf = (one: Task) => layout.excused?.[one.key] ?? 0
+    const stateOf = (one: Task) => statusOf(one, now, excusedOf(one))
+    const isLate = (one: Task) => stateOf(one) === 'late'
     const roots = prune(everything, one => {
       if (concealed.has(one.key) && !showHidden) return false
-      const status = statusOf(one, now)
+      const status = stateOf(one)
       return status === 'done' ? showDone : status === 'paused' ? showPaused : true
     })
-    const pausedCount = state.tasks.filter(one => statusOf(one, now) === 'paused' && !concealed.has(one.key)).length
+    const pausedCount = state.tasks.filter(one => stateOf(one) === 'paused' && !concealed.has(one.key)).length
     const concealedCount = state.tasks.filter(one => concealed.has(one.key)).length
     const focused = findNode(roots, focus)
     const task = state.tasks.find(one => one.key === selected)
@@ -414,8 +417,8 @@ export const register: Register = on => {
     // Un dossier dont les tâches sont seulement masquées n'est pas vide.
     const whole = findNode(everything, focus)
     const isEmpty = whole !== null && whole.folder.id !== UNSORTED && whole.children.length === 0 && whole.tasks.length === 0
-    const late = shown.filter(one => statusOf(one, now) === 'late')
-    const running = shown.filter(one => statusOf(one, now) === 'running')
+    const late = shown.filter(isLate)
+    const running = shown.filter(one => stateOf(one) === 'running')
     // Une demande reste affichée quel que soit le dossier ouvert.
     const pending = state.tasks
       .flatMap(one => {
@@ -498,9 +501,12 @@ export const register: Register = on => {
       )
     }
 
+    /** Boutons visibles sans survol : la roue crantée, et ceux que l'état de la tâche ajoute. */
+    const toolCount = (one: Task) => 1 + (isLate(one) ? 1 : 0) + (concealed.has(one.key) ? 1 : 0)
+
     const card = (one: Card) => {
       const { task: { key, origin }, color } = one
-      const status = statusOf(one.task, now)
+      const status = stateOf(one.task)
       const isConcealed = concealed.has(key)
       const isQuiet = isConcealed || status === 'paused' || status === 'done'
       const isWaiting = status === 'waiting'
@@ -521,7 +527,7 @@ export const register: Register = on => {
                 {icon(origin, status, color)}
               </Box>
               <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
-                <Box paddingRight={3}><Text size="body" weight="semibold" dimColor={isQuiet} maxLines={one.lines}>{one.title}</Text></Box>
+                <Box paddingRight={TOOL_WIDTH * toolCount(one.task)}><Text size="body" weight="semibold" dimColor={isQuiet} maxLines={one.lines}>{one.title}</Text></Box>
                 <Box justifyContent="space-between" gap={1}>
                   <Text size="caption" dimColor wrap="truncate">{rhythm(one.task)}</Text>
                   {note !== '' && <Box flexShrink={0}><Text size="caption" weight="medium" color={tone} dimColor={tone === undefined}>{note}</Text></Box>}
@@ -544,6 +550,7 @@ export const register: Register = on => {
                 ? tool(`restore-${key}`, 'show', m.actions.restore, () => setConcealed($, key, false))
                 : tool(`conceal-${key}`, 'hide', m.actions.conceal, () => setConcealed($, key, true))}
             </Box>
+            {status === 'late' && tool(`excuse-${key}`, 'excuse', m.actions.excuse, () => saveLayout($, excuse(key, missedRun(one.task, now))))}
             {tool(`configure-${key}`, 'configure', m.actions.configure, () => follow($, () => taskLink(one.task)))}
           </Box>
         </Box>
@@ -568,7 +575,7 @@ export const register: Register = on => {
         const { last, next } = times(one)
         return last.length + next.length
       }
-      const map = layMap(branches, e.props.bodyColumns, { labels, hub, timesLength })
+      const map = layMap(branches, e.props.bodyColumns, { labels, hub, timesLength, toolCount })
       const { Svg } = $.ui.resolve(e)
       return (
         <Box alignSelf="center" flexShrink={0} width={map.w} height={map.h}>
@@ -610,7 +617,7 @@ export const register: Register = on => {
         </Button>
         <Box flexDirection="column" paddingLeft={2}>
           {node.tasks.map(one => {
-            const status = statusOf(one, now)
+            const status = stateOf(one)
             return (
               <Button key={`task-${one.key}`} plain onPress={() => openTask($, one, offset)}>
                 <Text color={TONE[status]}>{GLYPH[status]}</Text> <Text bold>{shortTitle(one.title, labels)}</Text> <Text dimColor>{[rhythm(one), ...Object.values(times(one)), one.origin === 'cloud' ? m.legend.cloud : m.legend.local].filter(part => part !== '').join(', ')}</Text>
@@ -656,9 +663,10 @@ export const register: Register = on => {
 
     const details = (one: Task) => {
       const upcoming = nextRun(one, now)
-      const status = statusOf(one, now)
+      const status = stateOf(one)
       const home = findNode(everything, folderOf(one, layout))
       const waiting = pendingRun(one, now)
+      const missed = missedRun(one, now)
       const report = reportOf[one.key]
       const runs = report && report.runs.length > 0 ? report.runs : one.runs
       const isLoading = report?.isLoading ?? false
@@ -680,6 +688,17 @@ export const register: Register = on => {
           {waiting && (
             <Box flexDirection="column" paddingX={2} paddingY={1.2} borderStyle="round" borderColor="warning" backgroundColor={e.surface === 'terminal' ? undefined : AMBER.fill}>
               {request(one, waiting, 'answer')}
+            </Box>
+          )}
+          {missed !== null && (status === 'late' || (status === 'active' && excusedOf(one) >= missed)) && (
+            <Box
+              justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" paddingX={2} paddingY={1}
+              borderStyle="round" borderColor={status === 'late' ? 'error' : 'promptBorder'}
+            >
+              <Text dimColor={status !== 'late'}>{status === 'late' ? m.details.missed(dateOf(missed)) : m.details.excused(dateOf(missed))}</Text>
+              {status === 'late'
+                ? <Button key="excuse" label={m.actions.excuse} onPress={() => saveLayout($, excuse(one.key, missed))} />
+                : <Button key="accuse" label={m.actions.accuse} onPress={() => saveLayout($, excuse(one.key, null))} />}
             </Box>
           )}
           <Box gap="md" flexWrap="wrap">
@@ -818,6 +837,14 @@ export const register: Register = on => {
               <Text size="caption" dimColor>{label}</Text>
             </Box>
           ))}
+          {e.surface === 'desktop' && (
+            <Box key="legend-progress" alignItems="center" gap={1}>
+              <Box width={5} height={STROKE} padding={0} backgroundColor="promptBorder">
+                <Box width="60%" height={STROKE} padding={0} backgroundColor="inactive" />
+              </Box>
+              <Text size="caption" dimColor>{m.legend.progress}</Text>
+            </Box>
+          )}
           <Text size="caption" dimColor>{m.legend.color}</Text>
         </Box>
       )

@@ -50,6 +50,7 @@ Type `/task-tree` to open the panel. It never opens by itself, and reads nothing
 - Click the gear on a card to open the task's page in the Claude app and change its schedule or instructions.
 - To hide a task, move the pointer over its card and click the crossed-out eye, or use "Hide from the tree" in its details. "Also show hidden tasks" brings them back on screen, dimmed: click the eye on a card to put it back for good. A hidden task that waits for you is still listed under "Needs your attention".
 - The thin line at the bottom of a card shows how much of the time between its last run and the next one has passed.
+- A missed run turns the card red. If you checked and it is fine, click the check mark on the card, or "It is expected, clear the alert" in its details. The alert comes back if the next run is missed too.
 - Paused and finished tasks are hidden until you ask for them.
 
 ![The details of a task: schedule, latest runs, instructions and folder](docs/details.png)
@@ -94,7 +95,7 @@ One program, `/usr/bin/open`, and only when you click "Open the task", the gear 
 
 ### What it saves
 
-It writes no file of its own. Your folders, colors and settings, the tasks you hid, the language, and the latest known runs of your cloud tasks are kept in the plugin storage of Claude Code, on your Mac, under `~/.claude/plugins/store/`.
+It writes no file of its own. Your folders, colors and settings, the tasks you hid, the missed runs you marked as expected, the language, and the latest known runs of your cloud tasks are kept in the plugin storage of Claude Code, on your Mac, under `~/.claude/plugins/store/`.
 
 Claude Code deletes this storage when no session has used it for [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) days. The panel uses it each time a session starts, so it stays as long as the plugin is enabled and you use Claude Code.
 
@@ -117,7 +118,7 @@ The `/task-tree` command, and the hook that answers it by opening the panel. The
 | "Local tasks could not be read" | The message ends with the reason. If you used version 0.3 or earlier and it mentions JSON, `~/.claude/task-tree/layout.json` may be damaged: rename it. Otherwise, update the panel, then [open an issue](https://github.com/onehour-labs/task-tree/issues). |
 | "Claude app data not found on this computer" | Open the Claude desktop app at least once on this Mac, with the same user account. |
 | "Cloud tasks could not be read" | Check that you are online and signed in to Claude, then click "Refresh". The last known tasks stay on screen in the meantime. |
-| A task is marked as missed | Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
+| A task is marked as missed | A run is missed when it has not started two hours after its time. Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
 | A local task does not show as running | Click "Refresh": the panel reads your tasks every five minutes. |
 | An answered question is still listed | Click "Refresh". If you settled it elsewhere, archive its session in the app. |
 | A task is missing | Paused and finished tasks, and those you hid, are not shown: use the buttons at the top of the panel. |

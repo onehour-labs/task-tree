@@ -54,6 +54,7 @@ export const toTask = (raw: Json, now: number): Task | null => {
     isEnabled,
     isReminder,
     createdAt: millis(raw.created_at),
+    rescheduledAt: null,
     lastRunAt: millis(raw.last_fired_at),
     nextRunAt: millis(raw.run_once_at) ?? millis(raw.next_run_at),
     runs: lastFire(raw),

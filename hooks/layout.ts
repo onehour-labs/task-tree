@@ -59,3 +59,10 @@ export const conceal = (key: string, isHidden: boolean): Edit => ({ hidden = [],
   const others = hidden.filter(one => one !== key)
   return isHidden ? { ...layout, hidden: [...others, key] } : others.length === 0 ? layout : { ...layout, hidden: others }
 }
+
+/** Retient qu'un passage manqué est normal ; `null` remet l'alerte. */
+export const excuse = (key: string, missed: number | null): Edit => ({ excused = {}, ...layout }) => {
+  const { [key]: _, ...others } = excused
+  const kept = missed === null ? others : { ...others, [key]: missed }
+  return Object.keys(kept).length === 0 ? layout : { ...layout, excused: kept }
+}

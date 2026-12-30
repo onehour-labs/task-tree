@@ -28,6 +28,7 @@ const GEAR = '<path d="M6.55 3.32L6.88 1.50L9.12 1.50L9.45 3.32L10.29 3.67L11.81
 const EYE = '<path d="M1.6 8S3.9 3.7 8 3.7 14.4 8 14.4 8 12.1 12.3 8 12.3 1.6 8 1.6 8z"/><circle cx="8" cy="8" r="1.9"/>'
 const TOOLS = {
   configure: GEAR,
+  excuse: '<circle cx="8" cy="8" r="6.3"/><path d="M5.2 8.3l2 2 3.7-4.2"/>',
   hide: `${EYE}<path d="M2.6 13.4L13.4 2.6"/>`,
   show: EYE,
 }

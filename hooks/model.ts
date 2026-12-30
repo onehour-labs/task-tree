@@ -102,15 +102,23 @@ export const pendingRun = (task: Task, now: number): (Run & { ask: Ask }) | null
   return null
 }
 
-export const statusOf = (task: Task, now: number): Status => {
+/** Heure prévue du dernier passage qui n'a pas eu lieu ; `null` si tout est en ordre. */
+export const missedRun = (task: Task, now: number): number | null => {
+  if (!task.isEnabled || !task.cron) return null
+  const expected = occurrence(task.cron, task.offsetMinutes, now - GRACE, -1)
+  const known = task.lastRunAt ?? task.createdAt
+  if (expected === null || known === null || expected < (task.rescheduledAt ?? 0)) return null
+  // Une minute de marge : le déclenchement peut précéder l'heure de quelques secondes.
+  return expected > known + MINUTE ? expected : null
+}
+
+/** `excused` : passage manqué que la personne a jugé normal. Le suivant alerte de nouveau. */
+export const statusOf = (task: Task, now: number, excused = 0): Status => {
   if (pendingRun(task, now)) return 'waiting'
   if (task.isRunning) return 'running'
   if (!task.isEnabled) return task.cron ? 'paused' : 'done'
   if (!task.cron) return 'planned'
-  const expected = occurrence(task.cron, task.offsetMinutes, now - GRACE, -1)
-  const known = task.lastRunAt ?? task.createdAt
-  // Une minute de marge : le déclenchement peut précéder l'heure de quelques secondes.
-  return expected !== null && known !== null && expected > known + MINUTE ? 'late' : 'active'
+  return (missedRun(task, now) ?? 0) > excused ? 'late' : 'active'
 }
 
 /** Déplace les heures d'un cron vers un autre fuseau ; `null` si les jours du mois changeraient. */

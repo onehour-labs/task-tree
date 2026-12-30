@@ -5,21 +5,21 @@ import type { Layout, Run, Task } from '../types'
 import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import { taskIcon } from './icon'
-import { addFolder, assign, paint, removeFolder, rename, speak } from './layout'
+import { excuse, addFolder, assign, paint, removeFolder, rename, speak } from './layout'
 import { runLink, taskLink } from './links'
 import { liveOf, toSession } from './local'
 import { mergeRuns, parseLog } from './log'
 import { WIDE_FROM, layMap, shortTitle } from './map'
 import type { Area } from './map'
 import { drawings } from './wires'
-import { UNSORTED, buildTree, exactly, progressOf, describeCron, folderOf, formatDate, nextRun, occurrence, pendingRun, prune, relative, splitCron, statusOf } from './model'
+import { UNSORTED, buildTree, exactly, progressOf, describeCron, folderOf, formatDate, missedRun, nextRun, occurrence, pendingRun, prune, relative, splitCron, statusOf } from './model'
 
 const NOW = Date.UTC(2026, 11, 28, 11, 30) // lundi, 15 h 30 à Maurice
 const HOUR = 3_600_000
 
 const task = (patch: Partial<Task> = {}): Task => ({
   key: 'local:a', origin: 'local', title: 'Alpha', cron: '0 9 * * *', offsetMinutes: 240, isEnabled: true, isReminder: false,
-  createdAt: Date.UTC(2026, 0, 1), lastRunAt: Date.UTC(2026, 11, 28, 5, 3), nextRunAt: null, runs: [], isPersistent: false,
+  createdAt: Date.UTC(2026, 0, 1), rescheduledAt: null, lastRunAt: Date.UTC(2026, 11, 28, 5, 3), nextRunAt: null, runs: [], isPersistent: false,
   isRunning: false, summary: '', source: '~/work/alpha', ...patch,
 })
 const layout: Layout = {
@@ -63,6 +63,30 @@ describe('status', () => {
     expect(statusOf(task({ isEnabled: false, cron: null }), NOW)).toBe('done')
     expect(statusOf(task({ isRunning: true }), NOW)).toBe('running')
     expect(nextRun(task({ isEnabled: false }), NOW)).toBe(null)
+  })
+})
+
+describe('missed runs', () => {
+  const due = Date.UTC(2026, 11, 28, 5)
+  const late = task({ lastRunAt: NOW - 72 * HOUR })
+  test('expects nothing from before a change of schedule', () => {
+    // Partie à 9 h 40, puis déplacée de 9 h 40 à 10 h 06 après son passage.
+    const moved = task({ cron: '6 10 * * *', lastRunAt: Date.UTC(2026, 11, 28, 5, 41), rescheduledAt: Date.UTC(2026, 11, 28, 8, 22) })
+    expect(statusOf(moved, NOW)).toBe('active')
+    expect(statusOf({ ...moved, rescheduledAt: null }, NOW)).toBe('late')
+    // Le lendemain, un vrai oubli alerte bien.
+    expect(statusOf(moved, NOW + 24 * HOUR)).toBe('late')
+  })
+  test('clears an excused run, and alerts again on the next one', () => {
+    expect(missedRun(late, NOW)).toBe(due)
+    expect(statusOf(late, NOW, due)).toBe('active')
+    expect(statusOf(late, NOW + 24 * HOUR, due)).toBe('late')
+    expect(missedRun(task({ isEnabled: false }), NOW)).toBe(null)
+  })
+  test('keeps the other excuses, and leaves nothing behind', () => {
+    const both = excuse('b', 2)(excuse('a', 1)(layout))
+    expect(both.excused).toEqual({ a: 1, b: 2 })
+    expect(excuse('b', null)(excuse('a', null)(both))).toEqual(layout)
   })
 })
 
@@ -134,7 +158,7 @@ describe('map', () => {
 
   test('keeps every node apart and inside, at any width', () => {
     for (const columns of [30, 48, 80, WIDE_FROM - 1, WIDE_FROM, 160, 260]) {
-      const map = layMap(roots, columns, { labels: [], hub: '', timesLength: one => one.title.length })
+      const map = layMap(roots, columns, { labels: [], hub: '', timesLength: one => one.title.length, toolCount: one => (one.title === 'Court' ? 1 : 3) })
       const nodes: Area[] = [map.hub, ...map.headings, ...map.cards]
       expect(map.cards.length).toBe(tasks.length)
       expect(map.headings.length).toBe(folders.length)
@@ -156,7 +180,7 @@ describe('map', () => {
     }
   })
   test('puts branches on both sides of the centre when there is room', () => {
-    const map = layMap(roots, 160, { labels: [], hub: '', timesLength: () => 0 })
+    const map = layMap(roots, 160, { labels: [], hub: '', timesLength: () => 0, toolCount: () => 1 })
     expect(map.cards.some(card => card.x < map.hub.x)).toBe(true)
     expect(map.cards.some(card => card.x > map.hub.x)).toBe(true)
   })
@@ -479,6 +503,7 @@ test('the centre takes the chosen name, and the panel the chosen language', asyn
     await ui.select({ key: 'language', value: language })
     await clock.settle()
     expect(await says(CATALOGS[language].legend.active)).toBe(true)
+    expect(await says(CATALOGS[language].legend.progress)).toBe(true)
     expect(await says('QG')).toBe(true)
     expect(titles.at(-1)).toBe(CATALOGS[language].title)
   }
@@ -785,5 +810,36 @@ test('a hidden task leaves the tree until it is put back, and still asks for att
   await clock.settle()
   await ui.press({ key: 'close' })
   expect(await ui.find({ key: 'task-local:calm' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a missed run can be marked as expected from its card or its details, and the alert put back', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on, { now: NOW })
+  const { saved } = mac(on, [LATE, entry({ missedRunScanFloor: new Date(NOW - HOUR).toISOString(), cronExpression: '6 10 * * *' })])
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // L'horaire de cette tâche a changé après son passage : rien n'a été manqué.
+  expect(await ui.find({ key: 'excuse-local:a' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: '1 à vérifier' })).toBeDefined()
+  await ui.press({ key: 'excuse-local:late' })
+  await clock.settle()
+  expect(saved()?.excused).toEqual({ 'local:late': Date.UTC(2026, 11, 28, 5) })
+  expect(await ui.find({ key: 'excuse-local:late' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: '1 à vérifier' })).toBeUndefined()
+  await ui.press({ key: 'task-local:late' })
+  await ui.press({ key: 'accuse' })
+  await clock.settle()
+  expect(await ui.find({ key: 'excuse-local:late' })).toBeDefined()
+  await ui.press({ key: 'excuse' })
+  await clock.settle()
+  expect(await ui.find({ key: 'accuse' })).toBeDefined()
+  expect(await ui.find({ key: 'excuse-local:late' })).toBeUndefined()
   await ui.unmount()
 })

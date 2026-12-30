@@ -11,8 +11,8 @@ export type Point = { x: number; y: number }
 /** Une liaison : en coude arrondi, d'abord vers le bas, ou en courbe souple entre le centre et un dossier. */
 export type Wire = { kind: 'elbow' | 'curve'; from: Point; to: Point; color: string }
 export type TaskMap = { w: number; h: number; isWide: boolean; hub: Area; cards: Card[]; headings: Heading[]; wires: Wire[] }
-/** Ce que l'arbre doit savoir des textes : noms de dossiers, nom du centre, longueur des deux passages d'une tâche. */
-export type Texts = { labels: string[]; hub: string; timesLength: (task: Task) => number }
+/** Ce que l'arbre doit savoir des textes : noms de dossiers, nom du centre, longueur des deux passages et nombre de boutons visibles d'une tâche. */
+export type Texts = { labels: string[]; hub: string; timesLength: (task: Task) => number; toolCount: (task: Task) => number }
 
 /** En dessous, une seule colonne sous le centre ; au-dessus, une aile de chaque côté. */
 export const WIDE_FROM = 120
@@ -30,8 +30,9 @@ const BRANCH_GAP = 1.4
 const INDENT = 3
 /** Retrait du trait vertical sous un dossier. */
 const TRUNK = 1.4
-/** Place prise dans une carte par l'icône, la roue crantée et les marges. */
-const TITLE_CHROME = 11.4
+/** Place prise dans une carte par l'icône et les marges, puis par chaque bouton à côté du titre. */
+const TITLE_CHROME = 8.4
+export const TOOL_WIDTH = 3
 const TIMES_CHROME = 9.4
 /** Largeur moyenne d'une lettre, en colonnes : majorants mesurés sur la police de l'app. */
 const LETTER = 0.92
@@ -71,7 +72,7 @@ const layBranch = (node: Node, width: number, texts: Texts, depth = 0): Branch =
   for (const task of node.tasks) {
     const w = room - INDENT
     const title = shortTitle(task.title, texts.labels)
-    const lines = title.length * LETTER > w - TITLE_CHROME ? 2 : 1
+    const lines = title.length * LETTER > w - TITLE_CHROME - TOOL_WIDTH * texts.toolCount(task) ? 2 : 1
     const isStacked = texts.timesLength(task) * SMALL_LETTER > w - TIMES_CHROME
     const card: Card = { x: x + INDENT, y: branch.h + CARD_GAP, w, h: CARD_HEIGHT + lines + (isStacked ? SMALL_LINE : 0), task, title, lines, isStacked, color: node.color }
     branch.cards.push(card)
