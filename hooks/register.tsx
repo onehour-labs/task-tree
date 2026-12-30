@@ -356,6 +356,15 @@ const setConcealed = async ($: EngineInterface, key: string, isHidden: boolean) 
   if (layout && !layout.hidden) await change($, { showHidden: false })
 }
 
+/**
+ * Agrandit le panneau. L'app le réduit d'elle-même quand on quitte la session, sans le dire au moteur, qui le croit
+ * encore agrandi et ne transmet pas une demande identique : l'ouvrir d'abord à sa taille ordinaire la rend nouvelle.
+ */
+const expand = async ($: EngineInterface, title: string) => {
+  await $.ui.open({ id: PANE, title })
+  await $.ui.open({ id: PANE, title, placement: 'full' })
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -876,7 +885,7 @@ export const register: Register = on => {
               <Button key="hidden" label={showHidden ? m.actions.hideHidden : m.actions.showHidden(concealedCount)} onPress={() => change($, { showHidden: !showHidden })} />
             )}
             <Button key="done" label={showDone ? m.actions.hideDone : m.actions.showDone} onPress={() => change($, { showDone: !showDone })} />
-            {e.props.placement !== 'full' && <Button key="expand" label={m.actions.expand} onPress={() => $.ui.open({ id: PANE, title: m.title, placement: 'full' })} />}
+            {e.props.placement !== 'full' && <Button key="expand" label={m.actions.expand} onPress={() => expand($, m.title)} />}
             <Button key="settings" label={showSettings ? m.actions.hideSettings : m.actions.settings} onPress={() => change($, { showSettings: !showSettings })} />
             <Button key="refresh" label={state.isLoading ? m.actions.loading : m.actions.refresh} onPress={() => refresh($)} />
           </Box>

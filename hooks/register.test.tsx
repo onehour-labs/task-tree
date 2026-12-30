@@ -843,3 +843,31 @@ test('a missed run can be marked as expected from its card or its details, and t
   expect(await ui.find({ key: 'excuse-local:late' })).toBeUndefined()
   await ui.unmount()
 })
+
+test('the panel expands again after the app shrank it by itself', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  // Comme le moteur : l'app n'apprend que ce qui change.
+  const told: string[] = []
+  let seat = 'dock'
+  on('ui.open', (_, e) => {
+    const asked = e.placement ?? 'dock'
+    if (asked !== seat) told.push(asked)
+    seat = asked
+    return { value: { isPlaced: true } }
+  })
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on, { now: NOW })
+  mac(on, [entry()])
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'expand' })
+  expect(told).toEqual(['full'])
+  // Retour sur la session : le panneau est de nouveau réduit, le moteur le croit agrandi.
+  await ui.press({ key: 'expand' })
+  expect(told).toEqual(['full', 'dock', 'full'])
+  await ui.unmount()
+})
