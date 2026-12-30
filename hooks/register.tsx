@@ -36,6 +36,8 @@ const REFRESH_EVERY = 5 * 60_000
 const REDRAW_EVERY = 60_000
 /** Hauteur d'un trait de deux pixels, en lignes. */
 const STROKE = 0.1
+/** Marges du panneau agrandi, en colonnes et en demi-lignes : l'app n'en laisse aucune, alors qu'elle en met au panneau réduit. */
+const EDGE = { x: 3, y: 2 }
 const MAX_PAGES = 20
 
 const EMPTY: Snapshot = { tasks: [], layout: EMPTY_LAYOUT, readAt: null, isLoading: true, errors: [], locale: null, zone: null, offsetMinutes: 0 }
@@ -443,6 +445,7 @@ export const register: Register = on => {
     }
 
     const branches: Node[] = focused ? [focused] : roots
+    const edge = e.surface === 'desktop' && e.props.placement === 'full' ? EDGE : { x: 0, y: 0 }
 
     const rhythm = (one: Task) => {
       const upcoming = nextRun(one, now)
@@ -584,7 +587,7 @@ export const register: Register = on => {
         const { last, next } = times(one)
         return last.length + next.length
       }
-      const map = layMap(branches, e.props.bodyColumns, { labels, hub, timesLength, toolCount })
+      const map = layMap(branches, e.props.bodyColumns - 2 * edge.x, { labels, hub, timesLength, toolCount })
       const { Svg } = $.ui.resolve(e)
       return (
         <Box alignSelf="center" flexShrink={0} width={map.w} height={map.h}>
@@ -903,7 +906,7 @@ export const register: Register = on => {
     if (e.surface !== 'desktop') return page
     return (
       <Box flexDirection="column" minHeight={task ? top + bodyRows : undefined}>
-        {page}
+        <Box flexDirection="column" paddingX={edge.x} paddingY={edge.y}>{page}</Box>
         {task && modal(task)}
       </Box>
     )

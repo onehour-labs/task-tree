@@ -871,3 +871,23 @@ test('the panel expands again after the app shrank it by itself', async ($, on) 
   expect(told).toEqual(['full', 'dock', 'full'])
   await ui.unmount()
 })
+
+test('the expanded panel keeps its content off the edges, the docked one leaves that to the app', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on, { now: NOW })
+  mac(on, [entry(), entry({ id: 'other', displayName: 'Autre', cwd: '/Users/me/work/alpha' })])
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const paddings = async (placement: 'dock' | 'full') => {
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 160, placement }, surface: 'desktop' })
+    const tree = JSON.stringify(await ui.find({ type: 'Box' }))
+    await ui.unmount()
+    return tree
+  }
+  expect(await paddings('full')).toContain('"paddingX":3,"paddingY":2')
+  expect(await paddings('dock')).toContain('"paddingX":0,"paddingY":0')
+})
