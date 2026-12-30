@@ -5,19 +5,20 @@ import type { Failure, Folder, Layout, Origin, Report, Run, RunStatus, Snapshot,
 import { parsePage, toTask, zoneOffset } from './cloud'
 import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import type { ColorName, Messages } from './i18n'
-import { taskIcon } from './icon'
-import { EMPTY_LAYOUT, addFolder, assign, paint, removeFolder, rename, speak } from './layout'
+import { taskIcon, toolIcon } from './icon'
+import { EMPTY_LAYOUT, addFolder, assign, conceal, paint, removeFolder, rename, speak } from './layout'
 import type { Edit } from './layout'
 import { runLink, taskLink } from './links'
 import { createdAtOf, descriptionOf, liveOf, localeOf, ownerOf, parseRegistry, toLocalTask, toSession } from './local'
 import type { Json, Live, Session } from './local'
 import { MAX_RUNS, mergeRuns, parseLog } from './log'
 import { layMap, shortTitle } from './map'
-import type { Area, Bend } from './map'
+import type { Area, Card, Wire } from './map'
 import {
-  UNSORTED, allTasks, buildTree, describeCron, findNode, folderOf, formatDate, nextRun, pendingRun, prune, relative, span, statusOf,
+  UNSORTED, allTasks, buildTree, describeCron, exactly, findNode, folderOf, formatDate, nextRun, pendingRun, progressOf, prune, relative, statusOf,
 } from './model'
 import type { Node, Status } from './model'
+import { drawings } from './wires'
 
 const PANE = 'task-tree'
 /** Couleurs proposées pour un dossier : lisibles en trait et en fond léger, en clair comme en sombre. */
@@ -32,13 +33,18 @@ const VEIL = '#00000059'
 /** Fond des demandes et de leurs cartes : ambre léger, en clair comme en sombre. */
 const AMBER = { fill: '#c98a1b24', hover: '#c98a1b40' }
 const REFRESH_EVERY = 5 * 60_000
+const REDRAW_EVERY = 60_000
+/** Hauteur d'un trait de deux pixels, en lignes. */
+const STROKE = 0.1
 const MAX_PAGES = 20
 
 const EMPTY: Snapshot = { tasks: [], layout: EMPTY_LAYOUT, readAt: null, isLoading: true, errors: [], locale: null, zone: null, offsetMinutes: 0 }
 
 const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
-const view = atom({ plugin: 'task-tree', key: 'view' } as const, { focus: null, selected: null, top: 0, showDone: false, showPaused: false, showSettings: false } as View, { shape: 'view-4' })
+const view = atom({ plugin: 'task-tree', key: 'view' } as const, { focus: null, selected: null, top: 0, showDone: false, showPaused: false, showHidden: false, showSettings: false } as View, { shape: 'view-5' })
 const reports = atom({ plugin: 'task-tree', key: 'reports' } as const, {} as Record<string, Report>, { shape: 'reports-2' })
+/** Dernière minute dessinée : la changer redessine le panneau, et ses durées restent justes. */
+const minute = atom({ plugin: 'task-tree', key: 'minute' } as const, 0, { shape: 'minute-1' })
 
 const GLYPH: Record<Status, string> = { waiting: '◆', running: '▶', late: '!', active: '●', planned: '○', paused: '‖', done: '✓' }
 const TONE: Partial<Record<Status, 'success' | 'warning' | 'error'>> = { waiting: 'warning', running: 'success', late: 'error' }
@@ -344,6 +350,12 @@ const dropFolder = async ($: EngineInterface, folder: Folder) => {
   if (await saveLayout($, removeFolder(folder.id))) await change($, { focus: folder.parent })
 }
 
+/** Une fois la dernière tâche remise dans l'arbre, la suivante que l'on cache doit bien disparaître. */
+const setConcealed = async ($: EngineInterface, key: string, isHidden: boolean) => {
+  const layout = await saveLayout($, conceal(key, isHidden))
+  if (layout && !layout.hidden) await change($, { showHidden: false })
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -355,6 +367,12 @@ export const register: Register = on => {
     // Le module peut se recharger alors que le panneau est resté ouvert.
     void refreshIfOpen()
     $.clock.every(REFRESH_EVERY, () => void refreshIfOpen())
+    const redrawIfOpen = async () => {
+      if (!(await isOpen($))) return
+      const now = await $.clock.now()
+      await update($, minute, () => Math.floor(now / REDRAW_EVERY))
+    }
+    $.clock.every(REDRAW_EVERY, () => void redrawIfOpen())
     return started
   })
 
@@ -368,8 +386,9 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const state = await read($, snapshot)
-    const { focus, selected, top, showDone, showPaused, showSettings } = await read($, view)
+    const { focus, selected, top, showDone, showPaused, showHidden, showSettings } = await read($, view)
     const reportOf = await read($, reports)
+    await read($, minute)
     const now = await $.clock.now()
     const { layout } = state
     const m = CATALOGS[languageOf(layout.language, state.locale)]
@@ -381,11 +400,14 @@ export const register: Register = on => {
     const offsetNow = offsetAt(now)
 
     const everything = buildTree(state.tasks.map(one => ({ ...one, title: titleOf(one) })), layout, m.unsorted)
+    const concealed = new Set(layout.hidden ?? [])
     const roots = prune(everything, one => {
+      if (concealed.has(one.key) && !showHidden) return false
       const status = statusOf(one, now)
       return status === 'done' ? showDone : status === 'paused' ? showPaused : true
     })
-    const pausedCount = state.tasks.filter(one => statusOf(one, now) === 'paused').length
+    const pausedCount = state.tasks.filter(one => statusOf(one, now) === 'paused' && !concealed.has(one.key)).length
+    const concealedCount = state.tasks.filter(one => concealed.has(one.key)).length
     const focused = findNode(roots, focus)
     const task = state.tasks.find(one => one.key === selected)
     const shown = focused ? allTasks(focused) : roots.flatMap(allTasks)
@@ -414,13 +436,19 @@ export const register: Register = on => {
       const upcoming = nextRun(one, now)
       return one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : upcoming ? dateOf(upcoming) : m.cron.once
     }
-    const timing = (one: Task, status: Status) => {
+    /** Ce qui sort de l'ordinaire ; rien pour une tâche qui suit son cours. */
+    const flag = (one: Task, status: Status) => {
       const run = pendingRun(one, now)
       if (run) return m.attention.ask[run.ask.kind]
-      if (status === 'running') return m.status.running
-      if (status === 'late') return one.lastRunAt ? m.notStartedFor(span(one.lastRunAt, now, m)) : m.neverStarted
+      return status === 'active' || status === 'planned' ? '' : m.status[status]
+    }
+    /** Dernier et prochain passages. */
+    const times = (one: Task) => {
       const upcoming = nextRun(one, now)
-      return upcoming ? relative(upcoming, now, m) : m.status[status]
+      return {
+        last: one.lastRunAt ? exactly(one.lastRunAt, now, m) : one.cron ? m.neverStarted : '',
+        next: upcoming ? exactly(upcoming, now, m) : '',
+      }
     }
 
     /** Icône d'une tâche : sa forme dit où elle tourne. */
@@ -440,7 +468,7 @@ export const register: Register = on => {
       <Box justifyContent="space-between" alignItems="center" gap="sm">
         <Box flexDirection="column" flexShrink={1} minWidth={0}>
           {title !== undefined && <Text weight="semibold" maxLines={2}>{title}</Text>}
-          <Text size="footnote"><Text color="warning" weight="medium">{m.attention.ask[run.ask.kind]}</Text><Text dimColor>, {relative(run.startedAt, now, m)}</Text></Text>
+          <Text size="footnote"><Text color="warning" weight="medium">{m.attention.ask[run.ask.kind]}</Text><Text dimColor>, {exactly(run.startedAt, now, m)}</Text></Text>
           {run.ask.text !== null && <Text size="footnote" maxLines={3}>{run.ask.text}</Text>}
         </Box>
         <Box flexShrink={0}>
@@ -459,22 +487,95 @@ export const register: Register = on => {
 
     const at = (area: Area) => ({ position: 'absolute', left: area.x, top: area.y, width: area.w, height: area.h }) as const
 
-    /** Un cadre arrondi plus grand que la zone, dont seul un angle dépasse. */
-    const bend = (one: Bend) => {
-      const [edge, side] = one.corner.split('-') as ['top' | 'bottom', 'left' | 'right']
+    /** Petit bouton dessiné, au coin d'une carte. */
+    const tool = (key: string, kind: Parameters<typeof toolIcon>[0], label: string, onPress: () => unknown) => {
+      if (e.surface === 'terminal') return null
+      const { Svg } = $.ui.resolve(e)
       return (
-        <Box {...at(one)} overflow="hidden">
-          <Box position="absolute" {...{ [edge]: 0, [side]: 0 }} width={one.w + 6} height={one.h + 3} padding={0} borderStyle="bold" borderColor={one.color} />
+        <Button key={key} plain label={label} onPress={onPress}>
+          <Box width={3} height={1.3} padding={0} alignItems="center" justifyContent="center"><Svg source={toolIcon(kind)} alt="" width={15} height={15} /></Box>
+        </Button>
+      )
+    }
+
+    const card = (one: Card) => {
+      const { task: { key, origin }, color } = one
+      const status = statusOf(one.task, now)
+      const isConcealed = concealed.has(key)
+      const isQuiet = isConcealed || status === 'paused' || status === 'done'
+      const isWaiting = status === 'waiting'
+      const tone = TONE[status]
+      const { last, next } = times(one.task)
+      const note = flag(one.task, status)
+      const progress = isQuiet || isWaiting ? null : progressOf(one.task, now)
+      const surface = isWaiting ? AMBER.fill : 'userMessageBackground'
+      return (
+        <Box key={`card-${key}`} {...at(one)}>
+          <Button key={`task-${key}`} plain label={`${one.title}, ${m.status[status]}, ${origin === 'cloud' ? m.details.cloud : m.details.local}`} onPress={() => openTask($, one.task, offset)}>
+            <Box
+              width={one.w} height={one.h} alignItems="center" gap={1.2} paddingX={1.4} paddingY={0}
+              borderStyle="round" borderColor={tone ?? 'promptBorder'} borderDimColor={tone === undefined} backgroundColor={surface}
+              hover={{ borderColor: tone ?? color, backgroundColor: isWaiting ? AMBER.hover : 'userMessageBackgroundHover' }}
+            >
+              <Box width={3.6} height={1.5} flexShrink={0} alignItems="center" justifyContent="center" padding={0} borderStyle="single" borderColor={`${color}00`} backgroundColor={`${color}${isQuiet ? '14' : '24'}`}>
+                {icon(origin, status, color)}
+              </Box>
+              <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+                <Box paddingRight={3}><Text size="body" weight="semibold" dimColor={isQuiet} maxLines={one.lines}>{one.title}</Text></Box>
+                <Box justifyContent="space-between" gap={1}>
+                  <Text size="caption" dimColor wrap="truncate">{rhythm(one.task)}</Text>
+                  {note !== '' && <Box flexShrink={0}><Text size="caption" weight="medium" color={tone} dimColor={tone === undefined}>{note}</Text></Box>}
+                </Box>
+                <Box flexDirection={one.isStacked ? 'column' : 'row'} justifyContent="space-between" columnGap={1} rowGap={0}>
+                  {(last !== '' || !one.isStacked) && <Text size="caption" dimColor wrap="truncate">{last}</Text>}
+                  {next !== '' && <Text size="caption" weight="medium" dimColor={isQuiet} wrap="truncate">{next}</Text>}
+                </Box>
+              </Box>
+            </Box>
+          </Button>
+          {progress !== null && (
+            <Box position="absolute" left={1.6} right={1.6} bottom={0} height={STROKE} padding={0}>
+              <Box width={`${Math.max(1, Math.round(progress * 100))}%`} height={STROKE} padding={0} backgroundColor={color} />
+            </Box>
+          )}
+          <Box position="absolute" top={0.25} right={0.8} alignItems="center" gap={0}>
+            <Box {...(isConcealed ? {} : { display: 'none', hover: { display: 'flex' } } as const)} backgroundColor={isWaiting ? undefined : 'userMessageBackgroundHover'}>
+              {isConcealed
+                ? tool(`restore-${key}`, 'show', m.actions.restore, () => setConcealed($, key, false))
+                : tool(`conceal-${key}`, 'hide', m.actions.conceal, () => setConcealed($, key, true))}
+            </Box>
+            {tool(`configure-${key}`, 'configure', m.actions.configure, () => follow($, () => taskLink(one.task)))}
+          </Box>
         </Box>
       )
     }
 
-    /** L'arbre de l'app : chaque nœud est un vrai bouton, posé sur les traits. */
+    /** Un coude : le coin bas d'un cadre arrondi plus grand que la zone, dont le reste ne dépasse pas. */
+    const elbow = ({ from, to, color }: Wire) => {
+      const isMirrored = to.x < from.x
+      const [width, height] = [Math.abs(to.x - from.x), to.y - from.y + STROKE / 2]
+      return (
+        <Box {...at({ x: Math.min(from.x, to.x), y: from.y, w: width, h: height })} overflow="hidden">
+          <Box position="absolute" bottom={0} {...(isMirrored ? { right: 0 } : { left: 0 })} width={width + 6} height={height + 3} padding={0} borderStyle="bold" borderColor={color} />
+        </Box>
+      )
+    }
+
+    /** L'arbre de l'app : les liaisons dessous, et de vrais boutons par-dessus. */
     const chart = () => {
-      const map = layMap(branches, e.props.bodyColumns, labels, hub)
+      if (e.surface === 'terminal') return null
+      const timesLength = (one: Task) => {
+        const { last, next } = times(one)
+        return last.length + next.length
+      }
+      const map = layMap(branches, e.props.bodyColumns, { labels, hub, timesLength })
+      const { Svg } = $.ui.resolve(e)
       return (
         <Box alignSelf="center" flexShrink={0} width={map.w} height={map.h}>
-          {map.bends.map(bend)}
+          {map.wires.filter(one => one.kind === 'elbow').map(elbow)}
+          {drawings(map).map(({ key, area, source }) => (
+            <Box key={key} {...at(area)} flexDirection="column" padding={0}><Svg source={source} alt="" /></Box>
+          ))}
           <Box {...at(map.hub)}>
             <Button key="hub" plain label={focused ? `${hub}, ${m.actions.showAll}` : hub} onPress={() => change($, { focus: null })}>
               <Box width={map.hub.w} height={map.hub.h} flexDirection="column" alignItems="center" justifyContent="center" padding={0} borderStyle="round" borderColor="text" backgroundColor="text">
@@ -484,45 +585,19 @@ export const register: Register = on => {
             </Button>
           </Box>
           {map.headings.map(one => (
-            <Box {...at(one)}>
+            <Box key={`heading-${one.node.folder.id}`} {...at(one)}>
               <Button key={`folder-${one.node.folder.id}`} plain label={m.folder.describe(one.node.folder.label, one.count)} onPress={() => change($, { focus: focus === one.node.folder.id ? null : one.node.folder.id })}>
                 <Box
-                  key={`heading-${one.node.folder.id}`} width={one.w} height={one.h} alignItems="center" justifyContent="center" gap={1} padding={0}
-                  borderStyle="bold" borderColor={one.color} backgroundColor={`${one.color}2e`} hover={{ backgroundColor: `${one.color}55` }}
+                  width={one.w} height={one.h} alignItems="center" justifyContent="center" gap={1} padding={0}
+                  borderStyle="round" borderColor={`${one.color}80`} backgroundColor={`${one.color}24`} hover={{ borderColor: one.color, backgroundColor: `${one.color}40` }}
                 >
                   <Text weight="semibold" wrap="truncate">{one.node.folder.label}</Text>
-                  <Text size="caption" dimColor>{one.count}</Text>
+                  <Text size="caption" weight="medium" color={one.color}>{one.count}</Text>
                 </Box>
               </Button>
             </Box>
           ))}
-          {map.cards.map(one => {
-            const status = statusOf(one.task, now)
-            const isQuiet = status === 'paused' || status === 'done'
-            const isWaiting = status === 'waiting'
-            return (
-              <Box {...at(one)}>
-                <Button key={`task-${one.task.key}`} plain label={`${one.title}, ${m.status[status]}, ${one.task.origin === 'cloud' ? m.details.cloud : m.details.local}`} onPress={() => openTask($, one.task, offset)}>
-                  <Box
-                    key={`card-${one.task.key}`} width={one.w} height={one.h} flexDirection="column" justifyContent="center" paddingX={1.4} paddingY={0}
-                    borderStyle={isWaiting ? 'bold' : 'round'} borderColor={TONE[status] ?? 'promptBorder'} backgroundColor={isWaiting ? AMBER.fill : 'userMessageBackground'}
-                    hover={isWaiting ? { backgroundColor: AMBER.hover } : { borderColor: one.color, backgroundColor: 'userMessageBackgroundHover' }}
-                  >
-                    <Box alignItems="center" gap={1}>
-                      {icon(one.task.origin, status, one.color)}
-                      <Text size="body" weight="semibold" dimColor={isQuiet} maxLines={one.lines}>{one.title}</Text>
-                    </Box>
-                    <Box justifyContent="space-between" gap={1} paddingLeft={3}>
-                      <Text size="caption" dimColor wrap="truncate">{rhythm(one.task)}</Text>
-                      <Box flexShrink={0}>
-                        <Text size="caption" color={TONE[status]} dimColor={TONE[status] === undefined}>{timing(one.task, status)}</Text>
-                      </Box>
-                    </Box>
-                  </Box>
-                </Button>
-              </Box>
-            )
-          })}
+          {map.cards.map(card)}
         </Box>
       )
     }
@@ -538,7 +613,7 @@ export const register: Register = on => {
             const status = statusOf(one, now)
             return (
               <Button key={`task-${one.key}`} plain onPress={() => openTask($, one, offset)}>
-                <Text color={TONE[status]}>{GLYPH[status]}</Text> <Text bold>{shortTitle(one.title, labels)}</Text> <Text dimColor>{rhythm(one)}, {one.origin === 'cloud' ? m.legend.cloud : m.legend.local}</Text>
+                <Text color={TONE[status]}>{GLYPH[status]}</Text> <Text bold>{shortTitle(one.title, labels)}</Text> <Text dimColor>{[rhythm(one), ...Object.values(times(one)), one.origin === 'cloud' ? m.legend.cloud : m.legend.local].filter(part => part !== '').join(', ')}</Text>
               </Button>
             )
           })}
@@ -609,11 +684,12 @@ export const register: Register = on => {
           )}
           <Box gap="md" flexWrap="wrap">
             {fact(m.details.repeats, one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : m.cron.once, '')}
-            {fact(m.details.lastStart, one.lastRunAt ? relative(one.lastRunAt, now, m) : m.details.none, one.lastRunAt ? dateOf(one.lastRunAt) : '')}
-            {fact(m.details.next, upcoming ? relative(upcoming, now, m) : m.details.noNext, upcoming ? dateOf(upcoming) : '')}
+            {fact(m.details.lastStart, one.lastRunAt ? exactly(one.lastRunAt, now, m, 'full') : m.details.none, one.lastRunAt ? dateOf(one.lastRunAt) : '')}
+            {fact(m.details.next, upcoming ? exactly(upcoming, now, m, 'full') : m.details.noNext, upcoming ? dateOf(upcoming) : '')}
           </Box>
-          <Box>
+          <Box gap="xs" flexWrap="wrap">
             <Button key="open" variant={waiting ? 'secondary' : 'primary'} label={m.actions.openTask} onPress={() => follow($, () => taskLink(one))} />
+            <Button key="conceal" label={concealed.has(one.key) ? m.actions.restore : m.actions.conceal} onPress={() => setConcealed($, one.key, !concealed.has(one.key))} />
           </Box>
           <Box flexDirection="column" gap="sm">
             <Text weight="semibold">{isLoading ? m.details.runsLoading : m.details.runs}</Text>
@@ -747,20 +823,30 @@ export const register: Register = on => {
       )
     }
 
+    /** Un compte à surveiller, en pastille. */
+    const chip = (label: string, tone: 'success' | 'error') => (
+      <Box alignItems="center" paddingX={1.2} paddingY={0.2} borderStyle="round" borderColor={tone} borderDimColor>
+        <Text size="caption" weight="medium" color={tone}>{label}</Text>
+      </Box>
+    )
+
     const page = (
       <Box flexDirection="column" gap="md">
         <Box justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
-          <Text>
-            <Text weight="semibold">{m.tasks(shown.length)}</Text>
-            <Text dimColor>, {m.summary.running(running.length)}</Text>
-            {late.length > 0 && <Text color="error">, {m.summary.late(late.length)}</Text>}
-            <Text dimColor>{state.readAt ? `, ${m.summary.readAt(relative(state.readAt, now, m))}` : ''}</Text>
-          </Text>
+          <Box alignItems="center" flexWrap="wrap" gap="xs">
+            <Text size="heading" weight="semibold">{m.tasks(shown.length)}</Text>
+            {running.length > 0 && chip(m.summary.running(running.length), 'success')}
+            {late.length > 0 && chip(m.summary.late(late.length), 'error')}
+            {state.readAt !== null && <Text size="caption" dimColor>{m.summary.readAt(relative(state.readAt, now, m))}</Text>}
+          </Box>
           <Box gap="xs" flexWrap="wrap">
             {isEmpty && focused && <Button key="remove" label={m.actions.removeFolder} onPress={() => dropFolder($, focused.folder)} />}
             {focused && <Button key="back" label={m.actions.showAll} onPress={() => change($, { focus: null })} />}
             {pausedCount > 0 && (
               <Button key="paused" label={showPaused ? m.actions.hidePaused : m.actions.showPaused(pausedCount)} onPress={() => change($, { showPaused: !showPaused })} />
+            )}
+            {concealedCount > 0 && (
+              <Button key="hidden" label={showHidden ? m.actions.hideHidden : m.actions.showHidden(concealedCount)} onPress={() => change($, { showHidden: !showHidden })} />
             )}
             <Button key="done" label={showDone ? m.actions.hideDone : m.actions.showDone} onPress={() => change($, { showDone: !showDone })} />
             {e.props.placement !== 'full' && <Button key="expand" label={m.actions.expand} onPress={() => $.ui.open({ id: PANE, title: m.title, placement: 'full' })} />}

@@ -9,9 +9,11 @@ A panel for the Claude desktop app that shows all your scheduled tasks, local an
 ## What it does
 
 - Draws every scheduled task on a map, grouped by folder, with a cloud or computer icon to tell where it runs.
-- Shows when each task runs next, and flags the ones that missed a run.
+- Shows how long ago each task last ran and how long until it runs next, in days, hours and minutes, and flags the ones that missed a run.
 - Puts the tasks that wait for you above the tree, with what they ask and a button that opens the right session.
 - Opens a task's details in one click: latest runs with a short summary, instructions, and a button to open the task in the app.
+- Hides the tasks you do not need to see, such as a distant one, until you ask for them. They keep running.
+- Opens a task's page in the Claude app, where you can change its settings, with the gear on its card.
 - Lets you create folders and subfolders, pick their colors, and move tasks between them.
 - Lets you choose the name shown in the center and the language: English, French, Spanish or German. By default it follows the language of the Claude app.
 
@@ -45,6 +47,9 @@ Type `/task-tree` to open the panel. It never opens by itself, and reads nothing
 - "Needs your attention" lists the runs of the last seven days that ended on a question, wait for an approval, or failed. "Open the session" takes you there. A question leaves the list once you answer it or archive its session, and a failure once the task runs again.
 - Click a folder to see it alone, and to change its color.
 - Click a task to see its details, then use "Move to" to put it in a folder.
+- Click the gear on a card to open the task's page in the Claude app and change its schedule or instructions.
+- To hide a task, move the pointer over its card and click the crossed-out eye, or use "Hide from the tree" in its details. "Also show hidden tasks" brings them back on screen, dimmed: click the eye on a card to put it back for good. A hidden task that waits for you is still listed under "Needs your attention".
+- The thin line at the bottom of a card shows how much of the time between its last run and the next one has passed.
 - Paused and finished tasks are hidden until you ask for them.
 
 ![The details of a task: schedule, latest runs, instructions and folder](docs/details.png)
@@ -85,11 +90,11 @@ These requests hold a page number or the identifier of a cloud session, and noth
 
 ### What it runs
 
-One program, `/usr/bin/open`, and only when you click "Open the task", "Open the session" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved. For a cloud task, that identifier comes from your Claude account, and it is the only thing from the network that reaches the program.
+One program, `/usr/bin/open`, and only when you click "Open the task", the gear on a card, "Open the session" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved. For a cloud task, that identifier comes from your Claude account, and it is the only thing from the network that reaches the program.
 
 ### What it saves
 
-It writes no file of its own. Your folders, colors and settings, the language, and the latest known runs of your cloud tasks are kept in the plugin storage of Claude Code, on your Mac, under `~/.claude/plugins/store/`.
+It writes no file of its own. Your folders, colors and settings, the tasks you hid, the language, and the latest known runs of your cloud tasks are kept in the plugin storage of Claude Code, on your Mac, under `~/.claude/plugins/store/`.
 
 Claude Code deletes this storage when no session has used it for [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) days. The panel uses it each time a session starts, so it stays as long as the plugin is enabled and you use Claude Code.
 
@@ -115,7 +120,7 @@ The `/task-tree` command, and the hook that answers it by opening the panel. The
 | A task is marked as missed | Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
 | A local task does not show as running | Click "Refresh": the panel reads your tasks every five minutes. |
 | An answered question is still listed | Click "Refresh". If you settled it elsewhere, archive its session in the app. |
-| A task is missing | Paused and finished tasks are hidden: use the buttons at the top of the panel. |
+| A task is missing | Paused and finished tasks, and those you hid, are not shown: use the buttons at the top of the panel. |
 | A folder cannot be removed | Click the folder: "Delete this empty folder" only appears once its tasks and subfolders are gone. |
 
 To get the latest version:

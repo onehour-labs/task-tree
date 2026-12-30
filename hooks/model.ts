@@ -172,6 +172,30 @@ export const span = (at: number, now: number, m: Messages): string => {
 
 export const relative = (at: number, now: number, m: Messages): string => (at > now ? m.ahead : m.ago)(span(at, now, m))
 
+/** Au-delà, les heures et les minutes n'apportent plus rien. */
+const DAYS_ONLY_FROM = 30
+
+/** Temps avant ou depuis un instant, à la minute près : « il y a 2 jours 3 h 10 min », ou tout en lettres. */
+export const exactly = (at: number, now: number, m: Messages, style: 'short' | 'full' = 'short'): string => {
+  const total = Math.round(Math.abs(at - now) / MINUTE)
+  if (total === 0) return at > now ? m.soon : m.justNow
+  const [days, hours, minutes] = [Math.floor(total / 1440), Math.floor(total / 60) % 24, total % 60]
+  const units = style === 'full' ? m.full : { ...m, days: m.full.days }
+  const parts = [
+    days > 0 ? units.days(days) : '',
+    hours > 0 && days < DAYS_ONLY_FROM ? units.hours(hours) : '',
+    minutes > 0 && days < DAYS_ONLY_FROM ? units.minutes(minutes) : '',
+  ].filter(part => part !== '')
+  return (at > now ? m.ahead : m.ago)(style === 'full' ? m.and(parts) : parts.join(' '))
+}
+
+/** Part du temps écoulé entre le dernier passage et le prochain, de 0 à 1 ; `null` si l'un manque. */
+export const progressOf = (task: Task, now: number): number | null => {
+  const next = nextRun(task, now)
+  if (next === null || task.cron === null || task.lastRunAt === null || task.lastRunAt >= now) return null
+  return (now - task.lastRunAt) / (next - task.lastRunAt)
+}
+
 export const folderOf = (task: Task, layout: Layout): string => {
   const known = new Set(layout.folders.map(folder => folder.id))
   const chosen = layout.assignments[task.key]

@@ -52,6 +52,8 @@ export type Layout = {
   sources: Record<string, string>
   /** Nom affiché au centre ; absent, celui de la langue. */
   hub?: string
+  /** Tâches cachées de l'arbre, par clé. */
+  hidden?: string[]
   /** Langue choisie ; absente, celle de l'app. */
   language?: string
 }
@@ -78,11 +80,12 @@ export type View = {
   top: number
   showDone: boolean
   showPaused: boolean
+  showHidden: boolean
   showSettings: boolean
 }
 
 declare module 'claude-code' {
   interface PluginState {
-    'task-tree': { snapshot: Shaped<Snapshot>; view: Shaped<View>; reports: Shaped<Record<string, Report>> }
+    'task-tree': { snapshot: Shaped<Snapshot>; view: Shaped<View>; reports: Shaped<Record<string, Report>>; minute: Shaped<number> }
   }
 }

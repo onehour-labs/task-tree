@@ -11,7 +11,8 @@ import { liveOf, toSession } from './local'
 import { mergeRuns, parseLog } from './log'
 import { WIDE_FROM, layMap, shortTitle } from './map'
 import type { Area } from './map'
-import { UNSORTED, buildTree, describeCron, folderOf, formatDate, nextRun, occurrence, pendingRun, prune, relative, splitCron, statusOf } from './model'
+import { drawings } from './wires'
+import { UNSORTED, buildTree, exactly, progressOf, describeCron, folderOf, formatDate, nextRun, occurrence, pendingRun, prune, relative, splitCron, statusOf } from './model'
 
 const NOW = Date.UTC(2026, 11, 28, 11, 30) // lundi, 15 h 30 à Maurice
 const HOUR = 3_600_000
@@ -65,6 +66,30 @@ describe('status', () => {
   })
 })
 
+describe('times', () => {
+  test('says days, hours and minutes, and leaves out what is zero', () => {
+    const ahead = NOW + 52 * HOUR + 12 * 60_000
+    expect(exactly(ahead, NOW, CATALOGS.fr)).toBe('dans 2 jours 4 h 12 min')
+    expect(exactly(ahead, NOW, CATALOGS.fr, 'full')).toBe('dans 2 jours, 4 heures et 12 minutes')
+    expect(exactly(NOW - 25 * HOUR, NOW, CATALOGS.fr, 'full')).toBe('il y a 1 jour et 1 heure')
+    expect(exactly(NOW - 48 * HOUR, NOW, CATALOGS.en)).toBe('2 days ago')
+    expect(exactly(NOW - 61 * 60_000, NOW, CATALOGS.de, 'full')).toBe('vor 1 Stunde und 1 Minute')
+    expect(exactly(ahead, NOW, CATALOGS.es, 'full')).toBe('en 2 días, 4 horas y 12 minutos')
+  })
+  test('drops the hours of a distant date, and names the present', () => {
+    expect(exactly(NOW + 45 * 24 * HOUR + 3 * HOUR, NOW, CATALOGS.fr)).toBe('dans 45 jours')
+    expect(exactly(NOW, NOW, CATALOGS.fr)).toBe("à l'instant")
+    expect(exactly(NOW + 1000, NOW, CATALOGS.fr)).toBe("d'un instant à l'autre")
+  })
+  test('measures the way to the next run, only between two known runs', () => {
+    const progress = progressOf(task({ lastRunAt: Date.UTC(2026, 11, 28, 5) }), NOW) ?? -1
+    expect(progress > 0 && progress < 1).toBe(true)
+    expect(progressOf(task({ lastRunAt: null }), NOW)).toBe(null)
+    expect(progressOf(task({ isEnabled: false }), NOW)).toBe(null)
+    expect(progressOf(task({ cron: null, nextRunAt: NOW + HOUR }), NOW)).toBe(null)
+  })
+})
+
 describe('folders', () => {
   test('uses the choice, then the closest source, then the unsorted folder', () => {
     expect(folderOf(task({ key: 'local:pinned', source: '' }), layout)).toBe('alpha')
@@ -109,20 +134,29 @@ describe('map', () => {
 
   test('keeps every node apart and inside, at any width', () => {
     for (const columns of [30, 48, 80, WIDE_FROM - 1, WIDE_FROM, 160, 260]) {
-      const map = layMap(roots, columns, [])
+      const map = layMap(roots, columns, { labels: [], hub: '', timesLength: one => one.title.length })
       const nodes: Area[] = [map.hub, ...map.headings, ...map.cards]
       expect(map.cards.length).toBe(tasks.length)
       expect(map.headings.length).toBe(folders.length)
       expect(map.isWide).toBe(columns >= WIDE_FROM)
       expect(map.w <= Math.max(36, columns)).toBe(true)
-      expect([...nodes, ...map.bends].every(one => one.w > 0 && one.h > 0 && one.x >= -0.01 && one.y >= -0.01 && one.x + one.w <= map.w + 0.01 && one.y + one.h <= map.h + 0.01)).toBe(true)
+      expect(nodes.every(one => one.w > 0 && one.h > 0 && one.x >= -0.01 && one.y >= -0.01 && one.x + one.w <= map.w + 0.01 && one.y + one.h <= map.h + 0.01)).toBe(true)
       expect(nodes.some((one, index) => nodes.slice(index + 1).some(other => overlaps(one, other)))).toBe(false)
-      // Un trait peut toucher une carte, jamais la traverser.
-      expect(map.bends.some(bend => map.cards.some(card => overlaps(bend, { ...card, x: card.x + 0.3, w: card.w - 0.6 })))).toBe(false)
+      // Une liaison finit au bord d'un nœud, et n'en traverse aucun : le trait d'un coude, le couloir d'une courbe.
+      expect(map.wires.length).toBe(map.cards.length + map.headings.length)
+      const lanes = map.wires.flatMap(({ kind, from, to }): Area[] => {
+        const [x, y] = [Math.min(from.x, to.x), Math.min(from.y, to.y)]
+        const area = { x, y, w: Math.abs(to.x - from.x), h: Math.abs(to.y - from.y) }
+        return kind === 'curve' ? [area] : [{ ...area, x: from.x - 0.05, w: 0.1 }, { ...area, y: to.y - 0.05, h: 0.1 }]
+      })
+      expect(lanes.some(lane => map.cards.some(card => overlaps(lane, card)))).toBe(false)
+      const images = drawings(map)
+      expect(images.length).toBe(map.wires.filter(wire => wire.kind === 'curve').length + 1)
+      expect(images.every(({ source, area }) => area.w > 0 && area.h > 0 && !/NaN|undefined|Infinity/.test(source))).toBe(true)
     }
   })
   test('puts branches on both sides of the centre when there is room', () => {
-    const map = layMap(roots, 160, [])
+    const map = layMap(roots, 160, { labels: [], hub: '', timesLength: () => 0 })
     expect(map.cards.some(card => card.x < map.hub.x)).toBe(true)
     expect(map.cards.some(card => card.x > map.hub.x)).toBe(true)
   })
@@ -363,7 +397,7 @@ test('a new folder shows up empty at once, and an empty folder can be removed', 
   await ui.press({ key: 'color-#d14d41' })
   await clock.settle()
   expect(saved()?.folders.find(folder => folder.id === 'neuf')?.color).toBe('#d14d41')
-  expect(((await ui.find({ type: 'Box', key: 'heading-neuf' }))?.props as { borderColor?: string } | undefined)?.borderColor).toBe('#d14d41')
+  expect(JSON.stringify(await ui.find({ key: 'folder-neuf' }))).toContain('#d14d41')
   expect(await ui.find({ key: 'color-auto' })).toBeDefined()
   await ui.press({ key: 'remove' })
   await clock.settle()
@@ -703,5 +737,53 @@ test('a task that waits stands above the tree, and its button opens the right se
   await ui.press({ key: 'refresh' })
   await clock.settle()
   expect(await ui.find({ key: 'attention' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a hidden task leaves the tree until it is put back, and still asks for attention', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on, { now: NOW })
+  const opened: string[] = []
+  on('process.run', (_, e) => {
+    opened.push(e.argv.join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const { files } = mac(on, [entry(), entry({ id: 'calm', displayName: 'Calme' })])
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Les durées suivent l'horloge sans relire la moindre tâche.
+  expect(await ui.find({ type: 'Text', text: 'dans 17 h 30 min' })).toBeDefined()
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Text', text: 'dans 17 h 29 min' })).toBeDefined()
+  expect(await ui.find({ key: 'hidden' })).toBeUndefined()
+  await ui.press({ key: 'configure-local:a' })
+  expect(opened).toEqual(['/usr/bin/open claude://claude.ai/epitaxy/scheduled/a'])
+  await ui.press({ key: 'conceal-local:a' })
+  await clock.settle()
+  expect(await ui.find({ key: 'task-local:a' })).toBeUndefined()
+  expect(await ui.find({ key: 'task-local:calm' })).toBeDefined()
+  // Cachée, mais bloquée sur une question : elle reste signalée au-dessus de l'arbre.
+  files.set(`${STORE}/local_asks.json`, JSON.stringify({ sessionId: 'local_asks', cliSessionId: 'asks', createdAt: NOW - HOUR, scheduledTaskId: 'a', postTurnSummary: { status_category: 'blocked', status_detail: 'Bilan', needs_action: 'Quel devis ?' } }))
+  await ui.press({ key: 'refresh' })
+  await clock.settle()
+  expect(await ui.find({ key: 'attention-local:a' })).toBeDefined()
+  expect(await ui.find({ key: 'task-local:a' })).toBeUndefined()
+  await ui.press({ key: 'hidden' })
+  await ui.press({ key: 'restore-local:a' })
+  await clock.settle()
+  expect(await ui.find({ key: 'hidden' })).toBeUndefined()
+  expect(await ui.find({ key: 'task-local:a' })).toBeDefined()
+  // Le même choix depuis la fiche.
+  await ui.press({ key: 'task-local:calm' })
+  await ui.press({ key: 'conceal' })
+  await clock.settle()
+  await ui.press({ key: 'close' })
+  expect(await ui.find({ key: 'task-local:calm' })).toBeUndefined()
   await ui.unmount()
 })

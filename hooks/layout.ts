@@ -53,3 +53,9 @@ export const rename = (name: string): Edit => ({ hub: _, ...layout }) => {
 
 /** `auto` revient à la langue de l'app. */
 export const speak = (code: string): Edit => ({ language: _, ...layout }) => (code === 'auto' ? layout : { ...layout, language: code })
+
+/** Cache une tâche de l'arbre, ou l'y remet. Elle continue de tourner. */
+export const conceal = (key: string, isHidden: boolean): Edit => ({ hidden = [], ...layout }) => {
+  const others = hidden.filter(one => one !== key)
+  return isHidden ? { ...layout, hidden: [...others, key] } : others.length === 0 ? layout : { ...layout, hidden: others }
+}

@@ -29,6 +29,11 @@ export type Messages = {
   minutes: (count: number) => string
   hours: (count: number) => string
   days: (count: number) => string
+  /** Les mêmes, en toutes lettres, et de quoi les énumérer. */
+  full: { minutes: (count: number) => string; hours: (count: number) => string; days: (count: number) => string }
+  and: (items: string[]) => string
+  justNow: string
+  soon: string
   ago: (amount: string) => string
   ahead: (amount: string) => string
   cron: {
@@ -43,13 +48,12 @@ export type Messages = {
     monthDays: (days: number[]) => string
     once: string
   }
-  notStartedFor: (amount: string) => string
   neverStarted: string
   summary: { running: (count: number) => string; late: (count: number) => string; readAt: (when: string) => string }
   actions: {
     showAll: string; showPaused: (count: number) => string; hidePaused: string; showDone: string; hideDone: string
     expand: string; refresh: string; loading: string; settings: string; hideSettings: string; removeFolder: string
-    close: string; openTask: string; openRun: string; openSession: string; closeDetails: string
+    close: string; openTask: string; openRun: string; openSession: string; configure: string; conceal: string; restore: string; showHidden: (count: number) => string; hideHidden: string; closeDetails: string
   }
   details: {
     cloud: string; local: string; repeats: string; lastStart: string; next: string; none: string; noNext: string
@@ -102,6 +106,10 @@ const en: Messages = {
   minutes: count => `${count} min`,
   hours: count => `${count} h`,
   days: count => `${count} d`,
+  full: { minutes: count => plural(count, 'minute', 'minutes'), hours: count => plural(count, 'hour', 'hours'), days: count => plural(count, 'day', 'days') },
+  and: list('and'),
+  justNow: 'just now',
+  soon: 'any moment now',
   ago: amount => `${amount} ago`,
   ahead: amount => `in ${amount}`,
   cron: {
@@ -115,14 +123,14 @@ const en: Messages = {
     monthDays: days => `on day ${list('and')(days)} of the month`,
     once: 'one time',
   },
-  notStartedFor: amount => `not started for ${amount}`,
   neverStarted: 'never started',
   summary: { running: count => `${count} running`, late: count => `${count} to check`, readAt: when => `read ${when}` },
   actions: {
     showAll: 'Show all', showPaused: count => `Also show paused tasks (${count})`, hidePaused: 'Hide paused tasks',
     showDone: 'Show finished', hideDone: 'Hide finished', expand: 'Expand', refresh: 'Refresh', loading: 'Reading…',
     settings: 'Settings', hideSettings: 'Hide settings', removeFolder: 'Delete this empty folder',
-    close: 'Close', openTask: 'Open the task', openRun: 'View', openSession: 'Open the session', closeDetails: 'Close the details',
+    close: 'Close', openTask: 'Open the task', openRun: 'View', openSession: 'Open the session', configure: 'Configure the task', conceal: 'Hide from the tree', restore: 'Put back in the tree',
+    showHidden: count => `Also show hidden tasks (${count})`, hideHidden: 'Stop showing hidden tasks', closeDetails: 'Close the details',
   },
   details: {
     cloud: 'in the cloud', local: 'on this Mac', repeats: 'Repeats', lastStart: 'Last start', next: 'Next', none: 'none', noNext: 'none',
@@ -187,6 +195,10 @@ const fr: Messages = {
   minutes: count => `${count} min`,
   hours: count => `${count} h`,
   days: count => `${count} j`,
+  full: { minutes: count => `${count} minute${count < 2 ? '' : 's'}`, hours: count => `${count} heure${count < 2 ? '' : 's'}`, days: count => `${count} jour${count < 2 ? '' : 's'}` },
+  and: list('et'),
+  justNow: "à l'instant",
+  soon: "d'un instant à l'autre",
   ago: amount => `il y a ${amount}`,
   ahead: amount => `dans ${amount}`,
   cron: {
@@ -200,14 +212,14 @@ const fr: Messages = {
     monthDays: days => `le ${days.join(' et le ')} du mois`,
     once: 'une seule fois',
   },
-  notStartedFor: amount => `pas parti depuis ${amount}`,
   neverStarted: 'jamais parti',
   summary: { running: count => `${count} en cours`, late: count => `${count} à vérifier`, readAt: when => `lu ${when}` },
   actions: {
     showAll: 'Tout voir', showPaused: count => `Afficher aussi les tâches en pause (${count})`, hidePaused: 'Masquer les tâches en pause',
     showDone: 'Voir les terminées', hideDone: 'Masquer les terminées', expand: 'Agrandir', refresh: 'Actualiser', loading: 'Lecture…',
     settings: 'Réglages', hideSettings: 'Masquer les réglages', removeFolder: 'Supprimer ce dossier vide',
-    close: 'Fermer', openTask: 'Ouvrir la tâche', openRun: 'Voir', openSession: 'Ouvrir la session', closeDetails: 'Fermer la fiche',
+    close: 'Fermer', openTask: 'Ouvrir la tâche', openRun: 'Voir', openSession: 'Ouvrir la session', configure: 'Configurer la tâche', conceal: "Cacher de l'arbre", restore: "Remettre dans l'arbre",
+    showHidden: count => `Afficher aussi les tâches cachées (${count})`, hideHidden: 'Masquer les tâches cachées', closeDetails: 'Fermer la fiche',
   },
   details: {
     cloud: 'dans le cloud', local: 'sur le Mac', repeats: 'Répétition', lastStart: 'Dernier départ', next: 'Prochain', none: 'aucun', noNext: 'aucun',
@@ -272,6 +284,10 @@ const es: Messages = {
   minutes: count => `${count} min`,
   hours: count => `${count} h`,
   days: count => `${count} d`,
+  full: { minutes: count => plural(count, 'minuto', 'minutos'), hours: count => plural(count, 'hora', 'horas'), days: count => plural(count, 'día', 'días') },
+  and: list('y'),
+  justNow: 'ahora mismo',
+  soon: 'en cualquier momento',
   ago: amount => `hace ${amount}`,
   ahead: amount => `en ${amount}`,
   cron: {
@@ -285,14 +301,14 @@ const es: Messages = {
     monthDays: days => `el día ${list('y')(days)} del mes`,
     once: 'una sola vez',
   },
-  notStartedFor: amount => `sin iniciar desde hace ${amount}`,
   neverStarted: 'nunca iniciada',
   summary: { running: count => `${count} en curso`, late: count => `${count} por revisar`, readAt: when => `leído ${when}` },
   actions: {
     showAll: 'Ver todo', showPaused: count => `Mostrar también las tareas en pausa (${count})`, hidePaused: 'Ocultar las tareas en pausa',
     showDone: 'Ver las terminadas', hideDone: 'Ocultar las terminadas', expand: 'Ampliar', refresh: 'Actualizar', loading: 'Leyendo…',
     settings: 'Ajustes', hideSettings: 'Ocultar los ajustes', removeFolder: 'Eliminar esta carpeta vacía',
-    close: 'Cerrar', openTask: 'Abrir la tarea', openRun: 'Ver', openSession: 'Abrir la sesión', closeDetails: 'Cerrar la ficha',
+    close: 'Cerrar', openTask: 'Abrir la tarea', openRun: 'Ver', openSession: 'Abrir la sesión', configure: 'Configurar la tarea', conceal: 'Ocultar del árbol', restore: 'Volver a mostrar en el árbol',
+    showHidden: count => `Mostrar también las tareas ocultas (${count})`, hideHidden: 'Dejar de mostrar las tareas ocultas', closeDetails: 'Cerrar la ficha',
   },
   details: {
     cloud: 'en la nube', local: 'en este Mac', repeats: 'Repetición', lastStart: 'Último inicio', next: 'Próxima', none: 'ninguno', noNext: 'ninguna',
@@ -357,6 +373,10 @@ const de: Messages = {
   minutes: count => `${count} Min.`,
   hours: count => `${count} Std.`,
   days: count => plural(count, 'Tag', 'Tagen'),
+  full: { minutes: count => plural(count, 'Minute', 'Minuten'), hours: count => plural(count, 'Stunde', 'Stunden'), days: count => plural(count, 'Tag', 'Tagen') },
+  and: list('und'),
+  justNow: 'gerade eben',
+  soon: 'jeden Moment',
   ago: amount => `vor ${amount}`,
   ahead: amount => `in ${amount}`,
   cron: {
@@ -370,14 +390,14 @@ const de: Messages = {
     monthDays: days => `am ${list('und')(days.map(day => `${day}.`))} des Monats`,
     once: 'einmalig',
   },
-  notStartedFor: amount => `seit ${amount} nicht gestartet`,
   neverStarted: 'nie gestartet',
   summary: { running: count => `${count} laufend`, late: count => `${count} zu prüfen`, readAt: when => `gelesen ${when}` },
   actions: {
     showAll: 'Alles anzeigen', showPaused: count => `Auch pausierte Aufgaben anzeigen (${count})`, hidePaused: 'Pausierte Aufgaben ausblenden',
     showDone: 'Beendete anzeigen', hideDone: 'Beendete ausblenden', expand: 'Vergrößern', refresh: 'Aktualisieren', loading: 'Wird gelesen…',
     settings: 'Einstellungen', hideSettings: 'Einstellungen ausblenden', removeFolder: 'Diesen leeren Ordner löschen',
-    close: 'Schließen', openTask: 'Aufgabe öffnen', openRun: 'Ansehen', openSession: 'Sitzung öffnen', closeDetails: 'Details schließen',
+    close: 'Schließen', openTask: 'Aufgabe öffnen', openRun: 'Ansehen', openSession: 'Sitzung öffnen', configure: 'Aufgabe konfigurieren', conceal: 'Im Baum ausblenden', restore: 'Wieder im Baum anzeigen',
+    showHidden: count => `Auch ausgeblendete Aufgaben zeigen (${count})`, hideHidden: 'Ausgeblendete Aufgaben verbergen', closeDetails: 'Details schließen',
   },
   details: {
     cloud: 'in der Cloud', local: 'auf diesem Mac', repeats: 'Wiederholung', lastStart: 'Letzter Start', next: 'Nächster', none: 'keiner', noNext: 'keiner',
