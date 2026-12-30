@@ -7,11 +7,11 @@ import { CATALOGS, LANGUAGES, explain, languageOf } from './i18n'
 import { taskIcon } from './icon'
 import { addFolder, assign, paint, removeFolder, rename, speak } from './layout'
 import { runLink, taskLink } from './links'
-import { toSession } from './local'
+import { liveOf, toSession } from './local'
 import { mergeRuns, parseLog } from './log'
 import { WIDE_FROM, layMap, shortTitle } from './map'
 import type { Area } from './map'
-import { UNSORTED, buildTree, describeCron, folderOf, formatDate, nextRun, occurrence, prune, relative, splitCron, statusOf } from './model'
+import { UNSORTED, buildTree, describeCron, folderOf, formatDate, nextRun, occurrence, pendingRun, prune, relative, splitCron, statusOf } from './model'
 
 const NOW = Date.UTC(2026, 11, 28, 11, 30) // lundi, 15 h 30 à Maurice
 const HOUR = 3_600_000
@@ -526,7 +526,7 @@ test('a session says how its run ended', () => {
   const base = { sessionId: 'local_1', cliSessionId: 'c1', createdAt: NOW }
   expect(toSession({ ...base, postTurnSummary: { status_category: 'review_ready', status_detail: 'Fait' } }).run).toEqual({ sessionId: 'local_1', startedAt: NOW, status: 'done', summary: 'Fait' })
   expect(toSession({ ...base, turnWrapUp: { description: 'Bilan' }, postTurnSummary: { status_category: 'blocked', status_detail: 'x' } }).run.summary).toBe('Bilan')
-  expect(toSession({ ...base, error: 'coupé' }).run).toEqual({ sessionId: 'local_1', startedAt: NOW, status: 'failed', summary: 'coupé' })
+  expect(toSession({ ...base, error: 'coupé' }).run).toEqual({ sessionId: 'local_1', startedAt: NOW, status: 'failed', summary: 'coupé', ask: { kind: 'failure', text: 'coupé' } })
   expect(toSession(base).run.status).toBe('unknown')
 })
 
@@ -614,5 +614,94 @@ test('a damaged former file is reported, never replaced by an empty tree', async
   await clock.settle()
   expect(toasts.length).toBe(1)
   expect(saved()).toBeUndefined()
+  await ui.unmount()
+})
+
+describe('attention', () => {
+  const base = { sessionId: 'local_1', cliSessionId: 'c1', createdAt: NOW }
+  const askOf = (raw: Record<string, unknown>) => toSession({ ...base, ...raw }).run.ask
+
+  test('a session asks until it is answered or archived', () => {
+    const blocked = { postTurnSummary: { status_category: 'blocked', status_detail: 'Bilan', needs_action: 'Quel devis ?' } }
+    expect(askOf(blocked)).toEqual({ kind: 'question', text: 'Quel devis ?' })
+    expect(askOf({ postTurnSummary: { status_category: 'completed', status_detail: 'Bilan', asks_user: true } })).toEqual({ kind: 'question', text: 'Bilan' })
+    expect(askOf({ error: 'coupé' })).toEqual({ kind: 'failure', text: 'coupé' })
+    expect(askOf({ ...blocked, isArchived: true })).toBeUndefined()
+    expect(askOf({ postTurnSummary: { status_category: 'completed', status_detail: 'Bilan', needs_action: '' } })).toBeUndefined()
+  })
+  test('an open session tells a question from an approval', () => {
+    const live = (state: Record<string, unknown>) => liveOf(JSON.stringify({ sessionId: 'c1', statusUpdatedAt: NOW, ...state }), NOW)?.state
+    expect(live({ status: 'waiting', waitingFor: 'permission prompt' })).toBe('permission')
+    expect(live({ status: 'waiting', waitingFor: 'input needed' })).toBe('question')
+    expect(live({ status: 'busy' })).toBe('busy')
+    expect(live({ status: 'idle' })).toBeUndefined()
+  })
+  test('an old question fades, and a failure ends with the next run', () => {
+    const run = (hours: number, ask?: Run['ask']): Run => ({ sessionId: `local_${hours}`, startedAt: NOW - hours * HOUR, status: 'done', summary: null, ...(ask ? { ask } : {}) })
+    const question = { kind: 'question', text: null } as const
+    const failure = { kind: 'failure', text: null } as const
+    expect(pendingRun(task({ runs: [run(1), run(25, question)] }), NOW)?.sessionId).toBe('local_25')
+    expect(pendingRun(task({ runs: [run(200, question)] }), NOW)).toBe(null)
+    expect(pendingRun(task({ runs: [run(1, failure)] }), NOW)?.sessionId).toBe('local_1')
+    expect(pendingRun(task({ runs: [run(1), run(25, failure)] }), NOW)).toBe(null)
+    expect(statusOf(task({ isEnabled: false, cron: null, runs: [run(1, question)] }), NOW)).toBe('waiting')
+  })
+  test('a cloud run that could not start asks for a look', () => {
+    const raw = { id: 'trig_1', name: 'Veille', enabled: true, cron_expression: '0 9 * * *' }
+    const last = (status: string) => toTask({ ...raw, last_run: { fired_at: '2026-12-28T05:00:00Z', session_id: 'cse_1', status } }, NOW)?.runs[0]?.ask
+    expect(last('ROUTINE_RUN_STATUS_FAILED')).toEqual({ kind: 'failure', text: null })
+    expect(last('ROUTINE_RUN_STATUS_SUCCEEDED')).toBeUndefined()
+  })
+})
+
+test('a task that waits stands above the tree, and its button opens the right session', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'task-tree' } }))
+  on('ui.panes', () => ({ value: UP }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on, { now: NOW })
+  const opened: string[] = []
+  on('process.run', (_, e) => {
+    opened.push(e.argv.join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const session = (id: string, owner: string, createdAt: number, turn: Record<string, unknown>) =>
+    JSON.stringify({ sessionId: `local_${id}`, cliSessionId: id, createdAt, postTurnSummary: turn, scheduledTaskId: owner })
+  const asks = { status_category: 'blocked', status_detail: 'Bilan', needs_action: 'Quel devis ?' }
+  const { files } = mac(on, [entry(), entry({ id: 'once', displayName: 'Ponctuelle', cronExpression: '', enabled: false }), entry({ id: 'calm', displayName: 'Calme' })], { files: {
+    [`${STORE}/local_new.json`]: session('new', 'a', NOW - HOUR, { status_category: 'completed', status_detail: 'Fait' }),
+    [`${STORE}/local_asks.json`]: session('asks', 'a', NOW - 25 * HOUR, asks),
+    [`${STORE}/local_once.json`]: session('once', 'once', NOW - 2 * HOUR, { status_category: 'completed', status_detail: 'Fait' }),
+    [`${STORE}/local_calm.json`]: session('calm', 'calm', NOW - HOUR, asks),
+    '/Users/me/.claude/sessions/12.json': JSON.stringify({ sessionId: 'once', status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: NOW - HOUR }),
+    '/Users/me/.claude/sessions/13.json': JSON.stringify({ sessionId: 'calm', status: 'busy', statusUpdatedAt: NOW }),
+  } })
+  on('tool.call', () => ({ deny: 'hors ligne' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
+    const other = await $.ui.mount({ ...PANE, surface })
+    expect(await other.find({ key: 'attention-local:a' })).toBeDefined()
+    await other.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'À traiter (2)' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Quel devis ?' })).toBeDefined()
+  expect(await ui.find({ key: 'attention-local:calm' })).toBeUndefined()
+  // Terminée, donc masquée d'habitude : la demande la garde dans l'arbre.
+  expect(await ui.find({ key: 'task-local:once' })).toBeDefined()
+  await ui.press({ key: 'attention-local:a' })
+  await ui.press({ key: 'attention-local:once' })
+  await ui.press({ key: 'task-local:a' })
+  await ui.press({ key: 'answer' })
+  expect(opened).toEqual(['asks', 'once', 'asks'].map(id => `/usr/bin/open claude://claude.ai/epitaxy/local_${id}`))
+  await ui.press({ key: 'close' })
+  // Archiver la session la range : la demande disparaît à la lecture suivante.
+  files.set(`${STORE}/local_asks.json`, JSON.stringify({ ...JSON.parse(files.get(`${STORE}/local_asks.json`) ?? '{}'), isArchived: true }))
+  files.delete('/Users/me/.claude/sessions/12.json')
+  await ui.press({ key: 'refresh' })
+  await clock.settle()
+  expect(await ui.find({ key: 'attention' })).toBeUndefined()
   await ui.unmount()
 })

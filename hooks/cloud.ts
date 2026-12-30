@@ -31,7 +31,8 @@ const lastFire = (raw: Json): Run[] => {
   const startedAt = millis(last.fired_at)
   const sessionId = text(last.session_id)
   if (startedAt === null || !sessionId) return []
-  return [{ sessionId, startedAt, status: text(last.status).endsWith('_FAILED') ? 'failed' : 'unknown', summary: null }]
+  if (!text(last.status).endsWith('_FAILED')) return [{ sessionId, startedAt, status: 'unknown', summary: null }]
+  return [{ sessionId, startedAt, status: 'failed', summary: null, ask: { kind: 'failure', text: null } }]
 }
 
 /** Traduit une tâche cloud ; `null` pour ce qui n'a plus à être affiché. */

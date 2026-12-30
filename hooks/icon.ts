@@ -2,7 +2,7 @@ import type { Origin } from '../types'
 import type { Status } from './model'
 
 /** Une image n'a pas accès aux couleurs du thème : ces teintes se lisent en clair comme en sombre. */
-const TINT: Partial<Record<Status, string>> = { running: '#3f9b57', late: '#d14d41', paused: '#8b8d98', done: '#8b8d98' }
+const TINT: Partial<Record<Status, string>> = { waiting: '#c98a1b', running: '#3f9b57', late: '#d14d41', paused: '#8b8d98', done: '#8b8d98' }
 const NEUTRAL = '#7d8590'
 
 const SHAPE: Record<Origin | 'any', string> = {

@@ -1,4 +1,4 @@
-import type { Run, RunStatus, Task } from '../types'
+import type { Ask, Run, RunStatus, Task } from '../types'
 
 export type Json = Record<string, unknown>
 /** Exécution d'une tâche locale ; `cliSessionId` sert à savoir si elle tourne encore. */
@@ -6,6 +6,7 @@ export type Session = { cliSessionId: string; run: Run }
 
 /** Au-delà, une session restée « occupée » a sans doute été coupée. */
 const STALE = 12 * 3_600_000
+const MAX_ASK = 300
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 const record = (value: unknown): Json => (typeof value === 'object' && value !== null ? (value as Json) : {})
@@ -25,10 +26,15 @@ export const descriptionOf = (head: string): string => (/^description: (.*)$/m.e
 
 export const localeOf = (head: string): string | null => /"locale":\s*"([\w-]+)"/.exec(head)?.[1] ?? null
 
-/** Session de Claude Code au travail en ce moment ; `null` si elle attend. */
-export const busyId = (content: string, now: number): string | null => {
-  const state = record(JSON.parse(content))
-  return state.status === 'busy' && now - (millis(state.statusUpdatedAt) ?? now) < STALE ? text(state.sessionId) : null
+/** Session de Claude Code ouverte : au travail (`busy`), ou arrêtée sur une demande à la personne. */
+export type Live = { id: string; state: 'busy' | 'question' | 'permission' }
+
+/** État d'une session ouverte ; `null` si elle ne fait rien et n'attend rien. */
+export const liveOf = (content: string, now: number): Live | null => {
+  const { sessionId, status, statusUpdatedAt, waitingFor } = record(JSON.parse(content))
+  const id = text(sessionId)
+  if (status === 'waiting') return { id, state: waitingFor === 'permission prompt' || waitingFor === 'sandbox request' ? 'permission' : 'question' }
+  return status === 'busy' && now - (millis(statusUpdatedAt) ?? now) < STALE ? { id, state: 'busy' } : null
 }
 
 const RESULTS: Record<string, RunStatus> = {
@@ -38,10 +44,20 @@ const RESULTS: Record<string, RunStatus> = {
   blocked: 'blocked',
 }
 
+/** Demande laissée par une session à la fin de son tour. Archivée, elle est considérée comme traitée. */
+const askOf = (raw: Json, turn: Json, failure: string): Ask | null => {
+  if (raw.isArchived === true) return null
+  if (failure !== '') return { kind: 'failure', text: failure.slice(0, MAX_ASK) }
+  const needs = text(turn.needs_action).trim()
+  if (needs === '' && turn.asks_user !== true && turn.status_category !== 'blocked') return null
+  return { kind: 'question', text: (needs || text(turn.status_detail)).slice(0, MAX_ASK) || null }
+}
+
 export const toSession = (raw: Json): Session => {
   const turn = record(raw.postTurnSummary)
   const failure = raw.error ? String(raw.error) : ''
   const summary = text(record(raw.turnWrapUp).description) || text(turn.status_detail) || failure
+  const ask = askOf(raw, turn, failure)
   return {
     cliSessionId: text(raw.cliSessionId),
     run: {
@@ -49,6 +65,7 @@ export const toSession = (raw: Json): Session => {
       startedAt: millis(raw.createdAt) ?? 0,
       status: failure ? 'failed' : RESULTS[text(turn.status_category)] ?? 'unknown',
       summary: summary === '' ? null : summary.slice(0, 600),
+      ...(ask ? { ask } : {}),
     },
   }
 }
@@ -66,12 +83,17 @@ export const parseRegistry = (content: string): Entry[] => {
   return (scheduledTasks ?? []).map(raw => ({ id: text(raw.id), filePath: text(raw.filePath), raw }))
 }
 
-type Context = { home: string; offsetMinutes: number; sessions: readonly Session[]; busy: ReadonlySet<string>; description: string }
+type Context = { home: string; offsetMinutes: number; sessions: readonly Session[]; live: ReadonlyMap<string, Live['state']>; description: string }
 
 /** Traduit une tâche locale. */
-export const toLocalTask = ({ id, raw }: Entry, { home, offsetMinutes, sessions, busy, description }: Context): Task => {
+export const toLocalTask = ({ id, raw }: Entry, { home, offsetMinutes, sessions, live, description }: Context): Task => {
   const isEnabled = raw.enabled === true
-  const runs = sessions.map(({ cliSessionId, run }): Run => (busy.has(cliSessionId) ? { ...run, status: 'running' } : run))
+  const runs = sessions.map(({ cliSessionId, run }): Run => {
+    const state = live.get(cliSessionId)
+    if (state === undefined) return run
+    // Au travail, la session a déjà reçu sa réponse : sa demande précédente ne compte plus.
+    return state === 'busy' ? { ...run, status: 'running', ask: undefined } : { ...run, status: 'blocked', ask: { kind: state, text: null } }
+  })
   return {
     key: `local:${id}`,
     origin: 'local',

@@ -1,4 +1,4 @@
-import type { RunStatus } from '../types'
+import type { Ask, RunStatus } from '../types'
 import type { Status } from './model'
 
 const two = (value: number) => String(value).padStart(2, '0')
@@ -19,7 +19,9 @@ export type Messages = {
   tasks: (count: number) => string
   status: Record<Status, string>
   run: Record<RunStatus, string>
-  legend: { cloud: string; local: string; active: string; planned: string; running: string; late: string; paused: string; done: string; color: string }
+  /** Tâches qui attendent la personne. */
+  attention: { title: (count: number) => string; ask: Record<Ask['kind'], string> }
+  legend: { cloud: string; local: string; active: string; planned: string; waiting: string; running: string; late: string; paused: string; done: string; color: string }
   /** L'heure, la date, puis les deux ensemble. */
   time: (hour: number, minute: number) => string
   date: (year: number, month: number, day: number) => string
@@ -47,7 +49,7 @@ export type Messages = {
   actions: {
     showAll: string; showPaused: (count: number) => string; hidePaused: string; showDone: string; hideDone: string
     expand: string; refresh: string; loading: string; settings: string; hideSettings: string; removeFolder: string
-    close: string; openTask: string; openRun: string; closeDetails: string
+    close: string; openTask: string; openRun: string; openSession: string; closeDetails: string
   }
   details: {
     cloud: string; local: string; repeats: string; lastStart: string; next: string; none: string; noNext: string
@@ -90,9 +92,10 @@ const en: Messages = {
   untitled: 'Untitled',
   unsorted: 'Unsorted',
   tasks: count => plural(count, 'task', 'tasks'),
-  status: { running: 'running', late: 'missed run', active: 'active', planned: 'planned once', paused: 'paused', done: 'finished' },
+  status: { waiting: 'needs attention', running: 'running', late: 'missed run', active: 'active', planned: 'planned once', paused: 'paused', done: 'finished' },
   run: { done: 'finished', running: 'running', blocked: 'blocked', failed: 'failed', unknown: 'unknown outcome' },
-  legend: { cloud: 'Cloud', local: 'This Mac', active: 'Recurring', planned: 'One time', running: 'Running', late: 'Missed run', paused: 'Paused', done: 'Finished', color: 'Color: its folder’s' },
+  attention: { title: count => `Needs your attention (${count})`, ask: { question: 'waiting for your answer', permission: 'waiting for your approval', failure: 'run failed' } },
+  legend: { cloud: 'Cloud', local: 'This Mac', active: 'Recurring', planned: 'One time', waiting: 'Needs attention', running: 'Running', late: 'Missed run', paused: 'Paused', done: 'Finished', color: 'Color: its folder’s' },
   time: (hour, minute) => `${hour % 12 || 12}:${two(minute)} ${hour < 12 ? 'AM' : 'PM'}`,
   date: (year, month, day) => `${MONTHS[month - 1]} ${day}, ${year}`,
   moment: (date, time) => `${date} at ${time}`,
@@ -119,7 +122,7 @@ const en: Messages = {
     showAll: 'Show all', showPaused: count => `Also show paused tasks (${count})`, hidePaused: 'Hide paused tasks',
     showDone: 'Show finished', hideDone: 'Hide finished', expand: 'Expand', refresh: 'Refresh', loading: 'Reading…',
     settings: 'Settings', hideSettings: 'Hide settings', removeFolder: 'Delete this empty folder',
-    close: 'Close', openTask: 'Open the task', openRun: 'View', closeDetails: 'Close the details',
+    close: 'Close', openTask: 'Open the task', openRun: 'View', openSession: 'Open the session', closeDetails: 'Close the details',
   },
   details: {
     cloud: 'in the cloud', local: 'on this Mac', repeats: 'Repeats', lastStart: 'Last start', next: 'Next', none: 'none', noNext: 'none',
@@ -174,9 +177,10 @@ const fr: Messages = {
   untitled: 'Sans titre',
   unsorted: 'À ranger',
   tasks: count => `${count} ${count < 2 ? 'tâche' : 'tâches'}`,
-  status: { running: 'en cours', late: 'passage manqué', active: 'active', planned: 'prévue une fois', paused: 'en pause', done: 'terminée' },
+  status: { waiting: 'à traiter', running: 'en cours', late: 'passage manqué', active: 'active', planned: 'prévue une fois', paused: 'en pause', done: 'terminée' },
   run: { done: 'terminée', running: 'en cours', blocked: 'bloquée', failed: 'en échec', unknown: 'issue inconnue' },
-  legend: { cloud: 'Cloud', local: 'Mac', active: 'Récurrente', planned: 'Une seule fois', running: 'En cours', late: 'Passage manqué', paused: 'En pause', done: 'Terminée', color: 'Couleur : celle du dossier' },
+  attention: { title: count => `À traiter (${count})`, ask: { question: 'attend une réponse', permission: 'attend une autorisation', failure: 'exécution en échec' } },
+  legend: { cloud: 'Cloud', local: 'Mac', active: 'Récurrente', planned: 'Une seule fois', waiting: 'À traiter', running: 'En cours', late: 'Passage manqué', paused: 'En pause', done: 'Terminée', color: 'Couleur : celle du dossier' },
   time: (hour, minute) => `${hour} h ${two(minute)}`,
   date: (year, month, day) => `${two(day)}/${two(month)}/${year}`,
   moment: (date, time) => `${date} à ${time}`,
@@ -203,7 +207,7 @@ const fr: Messages = {
     showAll: 'Tout voir', showPaused: count => `Afficher aussi les tâches en pause (${count})`, hidePaused: 'Masquer les tâches en pause',
     showDone: 'Voir les terminées', hideDone: 'Masquer les terminées', expand: 'Agrandir', refresh: 'Actualiser', loading: 'Lecture…',
     settings: 'Réglages', hideSettings: 'Masquer les réglages', removeFolder: 'Supprimer ce dossier vide',
-    close: 'Fermer', openTask: 'Ouvrir la tâche', openRun: 'Voir', closeDetails: 'Fermer la fiche',
+    close: 'Fermer', openTask: 'Ouvrir la tâche', openRun: 'Voir', openSession: 'Ouvrir la session', closeDetails: 'Fermer la fiche',
   },
   details: {
     cloud: 'dans le cloud', local: 'sur le Mac', repeats: 'Répétition', lastStart: 'Dernier départ', next: 'Prochain', none: 'aucun', noNext: 'aucun',
@@ -258,9 +262,10 @@ const es: Messages = {
   untitled: 'Sin título',
   unsorted: 'Sin clasificar',
   tasks: count => plural(count, 'tarea', 'tareas'),
-  status: { running: 'en curso', late: 'ejecución omitida', active: 'activa', planned: 'prevista una vez', paused: 'en pausa', done: 'terminada' },
+  status: { waiting: 'requiere atención', running: 'en curso', late: 'ejecución omitida', active: 'activa', planned: 'prevista una vez', paused: 'en pausa', done: 'terminada' },
   run: { done: 'terminada', running: 'en curso', blocked: 'bloqueada', failed: 'con error', unknown: 'resultado desconocido' },
-  legend: { cloud: 'Nube', local: 'Mac', active: 'Recurrente', planned: 'Una sola vez', running: 'En curso', late: 'Ejecución omitida', paused: 'En pausa', done: 'Terminada', color: 'Color: el de la carpeta' },
+  attention: { title: count => `Requiere tu atención (${count})`, ask: { question: 'espera una respuesta', permission: 'espera una autorización', failure: 'ejecución con error' } },
+  legend: { cloud: 'Nube', local: 'Mac', active: 'Recurrente', planned: 'Una sola vez', waiting: 'Requiere atención', running: 'En curso', late: 'Ejecución omitida', paused: 'En pausa', done: 'Terminada', color: 'Color: el de la carpeta' },
   time: clock,
   date: (year, month, day) => `${two(day)}/${two(month)}/${year}`,
   moment: (date, time) => `${date}, ${time}`,
@@ -287,7 +292,7 @@ const es: Messages = {
     showAll: 'Ver todo', showPaused: count => `Mostrar también las tareas en pausa (${count})`, hidePaused: 'Ocultar las tareas en pausa',
     showDone: 'Ver las terminadas', hideDone: 'Ocultar las terminadas', expand: 'Ampliar', refresh: 'Actualizar', loading: 'Leyendo…',
     settings: 'Ajustes', hideSettings: 'Ocultar los ajustes', removeFolder: 'Eliminar esta carpeta vacía',
-    close: 'Cerrar', openTask: 'Abrir la tarea', openRun: 'Ver', closeDetails: 'Cerrar la ficha',
+    close: 'Cerrar', openTask: 'Abrir la tarea', openRun: 'Ver', openSession: 'Abrir la sesión', closeDetails: 'Cerrar la ficha',
   },
   details: {
     cloud: 'en la nube', local: 'en este Mac', repeats: 'Repetición', lastStart: 'Último inicio', next: 'Próxima', none: 'ninguno', noNext: 'ninguna',
@@ -342,9 +347,10 @@ const de: Messages = {
   untitled: 'Ohne Titel',
   unsorted: 'Nicht einsortiert',
   tasks: count => plural(count, 'Aufgabe', 'Aufgaben'),
-  status: { running: 'läuft', late: 'Lauf verpasst', active: 'aktiv', planned: 'einmalig geplant', paused: 'pausiert', done: 'beendet' },
+  status: { waiting: 'braucht Aufmerksamkeit', running: 'läuft', late: 'Lauf verpasst', active: 'aktiv', planned: 'einmalig geplant', paused: 'pausiert', done: 'beendet' },
   run: { done: 'beendet', running: 'läuft', blocked: 'blockiert', failed: 'fehlgeschlagen', unknown: 'Ergebnis unbekannt' },
-  legend: { cloud: 'Cloud', local: 'Mac', active: 'Wiederkehrend', planned: 'Einmalig', running: 'Läuft', late: 'Lauf verpasst', paused: 'Pausiert', done: 'Beendet', color: 'Farbe: die des Ordners' },
+  attention: { title: count => `Braucht deine Aufmerksamkeit (${count})`, ask: { question: 'wartet auf eine Antwort', permission: 'wartet auf eine Freigabe', failure: 'Lauf fehlgeschlagen' } },
+  legend: { cloud: 'Cloud', local: 'Mac', active: 'Wiederkehrend', planned: 'Einmalig', waiting: 'Braucht Aufmerksamkeit', running: 'Läuft', late: 'Lauf verpasst', paused: 'Pausiert', done: 'Beendet', color: 'Farbe: die des Ordners' },
   time: clock,
   date: (year, month, day) => `${two(day)}.${two(month)}.${year}`,
   moment: (date, time) => `${date}, ${time}`,
@@ -371,7 +377,7 @@ const de: Messages = {
     showAll: 'Alles anzeigen', showPaused: count => `Auch pausierte Aufgaben anzeigen (${count})`, hidePaused: 'Pausierte Aufgaben ausblenden',
     showDone: 'Beendete anzeigen', hideDone: 'Beendete ausblenden', expand: 'Vergrößern', refresh: 'Aktualisieren', loading: 'Wird gelesen…',
     settings: 'Einstellungen', hideSettings: 'Einstellungen ausblenden', removeFolder: 'Diesen leeren Ordner löschen',
-    close: 'Schließen', openTask: 'Aufgabe öffnen', openRun: 'Ansehen', closeDetails: 'Details schließen',
+    close: 'Schließen', openTask: 'Aufgabe öffnen', openRun: 'Ansehen', openSession: 'Sitzung öffnen', closeDetails: 'Details schließen',
   },
   details: {
     cloud: 'in der Cloud', local: 'auf diesem Mac', repeats: 'Wiederholung', lastStart: 'Letzter Start', next: 'Nächster', none: 'keiner', noNext: 'keiner',

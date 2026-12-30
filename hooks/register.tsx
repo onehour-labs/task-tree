@@ -9,13 +9,13 @@ import { taskIcon } from './icon'
 import { EMPTY_LAYOUT, addFolder, assign, paint, removeFolder, rename, speak } from './layout'
 import type { Edit } from './layout'
 import { runLink, taskLink } from './links'
-import { busyId, createdAtOf, descriptionOf, localeOf, ownerOf, parseRegistry, toLocalTask, toSession } from './local'
-import type { Json, Session } from './local'
+import { createdAtOf, descriptionOf, liveOf, localeOf, ownerOf, parseRegistry, toLocalTask, toSession } from './local'
+import type { Json, Live, Session } from './local'
 import { MAX_RUNS, mergeRuns, parseLog } from './log'
 import { layMap, shortTitle } from './map'
 import type { Area, Bend } from './map'
 import {
-  UNSORTED, allTasks, buildTree, describeCron, findNode, folderOf, formatDate, nextRun, prune, relative, span, statusOf,
+  UNSORTED, allTasks, buildTree, describeCron, findNode, folderOf, formatDate, nextRun, pendingRun, prune, relative, span, statusOf,
 } from './model'
 import type { Node, Status } from './model'
 
@@ -29,6 +29,8 @@ const PALETTE: { value: string; name: ColorName }[] = [
   { value: '#946c3f', name: 'brown' }, { value: '#7d8590', name: 'gray' },
 ]
 const VEIL = '#00000059'
+/** Fond des demandes et de leurs cartes : ambre léger, en clair comme en sombre. */
+const AMBER = { fill: '#c98a1b24', hover: '#c98a1b40' }
 const REFRESH_EVERY = 5 * 60_000
 const MAX_PAGES = 20
 
@@ -38,8 +40,8 @@ const snapshot = atom({ plugin: 'task-tree', key: 'snapshot' } as const, EMPTY, 
 const view = atom({ plugin: 'task-tree', key: 'view' } as const, { focus: null, selected: null, top: 0, showDone: false, showPaused: false, showSettings: false } as View, { shape: 'view-4' })
 const reports = atom({ plugin: 'task-tree', key: 'reports' } as const, {} as Record<string, Report>, { shape: 'reports-2' })
 
-const GLYPH: Record<Status, string> = { running: '▶', late: '!', active: '●', planned: '○', paused: '‖', done: '✓' }
-const TONE: Partial<Record<Status, 'success' | 'error'>> = { running: 'success', late: 'error' }
+const GLYPH: Record<Status, string> = { waiting: '◆', running: '▶', late: '!', active: '●', planned: '○', paused: '‖', done: '✓' }
+const TONE: Partial<Record<Status, 'success' | 'warning' | 'error'>> = { waiting: 'warning', running: 'success', late: 'error' }
 
 const RUN_GLYPH: Record<RunStatus, string> = { done: '✓', running: '▶', blocked: '!', failed: '✗', unknown: '?' }
 const RUN_TONE: Partial<Record<RunStatus, 'success' | 'warning' | 'error'>> = { done: 'success', running: 'success', blocked: 'warning', failed: 'error' }
@@ -116,11 +118,12 @@ const readRuns = async ($: EngineInterface, files: readonly SessionFile[], error
   return runs
 }
 
-const readBusy = async ($: EngineInterface, home: string, now: number): Promise<Set<string>> => {
+/** Sessions au travail ou en attente d'une réponse, par identifiant. */
+const readLive = async ($: EngineInterface, home: string, now: number): Promise<Map<string, Live['state']>> => {
   const folder = `${home}/.claude/sessions`
   const entries = await $.fs.list(folder).catch(() => [] as FsEntry[])
-  const states = await inBatches(entries.filter(entry => /^\d+\.json$/.test(entry.name)), async entry => busyId(await $.fs.read(`${folder}/${entry.name}`), now))
-  return new Set(states.flatMap(state => (state.status === 'fulfilled' && state.value !== null ? [state.value] : [])))
+  const states = await inBatches(entries.filter(entry => /^\d+\.json$/.test(entry.name)), async entry => liveOf(await $.fs.read(`${folder}/${entry.name}`), now))
+  return new Map(states.flatMap(state => (state.status === 'fulfilled' && state.value !== null ? [[state.value.id, state.value.state] as const] : [])))
 }
 
 /** Dossiers de sessions de l'app : un par compte et organisation. */
@@ -167,7 +170,7 @@ const readLocal = async ($: EngineInterface, now: number): Promise<LocalRead> =>
   const files = registries.length === 0 ? [] : stores.flatMap(({ path, entries }) =>
     entries.filter(entry => /^local_.*\.json$/.test(entry.name)).map(entry => ({ path: `${path}/${entry.name}`, stamp: `${entry.mtimeMs}:${entry.size}`, size: entry.size })))
 
-  const [{ layout }, busy, runs] = await Promise.all([openLayout($), readBusy($, home, now), readRuns($, files, errors)])
+  const [{ layout }, live, runs] = await Promise.all([openLayout($), readLive($, home, now), readRuns($, files, errors)])
   // Le reste des réglages de l'app ne regarde pas le panneau : seul le début du fichier est lu.
   const locale = localeOf(await $.fs.read(`${app}/config.json`, { offset: 0, length: 128 }).catch(() => ''))
   // Le nom du fuseau date juste malgré l'heure d'été.
@@ -179,7 +182,7 @@ const readLocal = async ($: EngineInterface, now: number): Promise<LocalRead> =>
   for (const { path } of registries) {
     for (const entry of parseRegistry(await $.fs.read(`${path}/scheduled-tasks.json`))) {
       const head = entry.filePath === '' ? '' : await $.fs.read(entry.filePath, { offset: 0, length: HEAD }).catch(() => '')
-      tasks.push(toLocalTask(entry, { home, offsetMinutes, busy, sessions: runs.get(entry.id) ?? [], description: descriptionOf(head) }))
+      tasks.push(toLocalTask(entry, { home, offsetMinutes, live, sessions: runs.get(entry.id) ?? [], description: descriptionOf(head) }))
     }
   }
   return { tasks, layout, errors, locale, zone, offsetMinutes }
@@ -391,11 +394,18 @@ export const register: Register = on => {
     const isEmpty = whole !== null && whole.folder.id !== UNSORTED && whole.children.length === 0 && whole.tasks.length === 0
     const late = shown.filter(one => statusOf(one, now) === 'late')
     const running = shown.filter(one => statusOf(one, now) === 'running')
+    // Une demande reste affichée quel que soit le dossier ouvert.
+    const pending = state.tasks
+      .flatMap(one => {
+        const run = pendingRun(one, now)
+        return run ? [{ task: one, run }] : []
+      })
+      .sort((a, b) => b.run.startedAt - a.run.startedAt)
     const labels = layout.folders.map(folder => folder.label)
     const { offset, bodyRows } = e.props.scroll
 
     if (e.props.placement === 'widget') {
-      return <Text>{m.tasks(shown.length)}, {m.summary.running(running.length)}, {m.summary.late(late.length)}</Text>
+      return <Text>{m.tasks(shown.length)}, {m.summary.running(running.length)}, {m.summary.late(late.length)}{pending.length > 0 ? `, ${m.attention.title(pending.length)}` : ''}</Text>
     }
 
     const branches: Node[] = focused ? [focused] : roots
@@ -405,6 +415,8 @@ export const register: Register = on => {
       return one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : upcoming ? dateOf(upcoming) : m.cron.once
     }
     const timing = (one: Task, status: Status) => {
+      const run = pendingRun(one, now)
+      if (run) return m.attention.ask[run.ask.kind]
       if (status === 'running') return m.status.running
       if (status === 'late') return one.lastRunAt ? m.notStartedFor(span(one.lastRunAt, now, m)) : m.neverStarted
       const upcoming = nextRun(one, now)
@@ -422,6 +434,28 @@ export const register: Register = on => {
         </Box>
       )
     }
+
+    /** Une demande : ce qui est attendu, depuis quand, et le bouton qui ouvre la bonne session. */
+    const request = (one: Task, run: NonNullable<ReturnType<typeof pendingRun>>, key: string, title?: string) => (
+      <Box justifyContent="space-between" alignItems="center" gap="sm">
+        <Box flexDirection="column" flexShrink={1} minWidth={0}>
+          {title !== undefined && <Text weight="semibold" maxLines={2}>{title}</Text>}
+          <Text size="footnote"><Text color="warning" weight="medium">{m.attention.ask[run.ask.kind]}</Text><Text dimColor>, {relative(run.startedAt, now, m)}</Text></Text>
+          {run.ask.text !== null && <Text size="footnote" maxLines={3}>{run.ask.text}</Text>}
+        </Box>
+        <Box flexShrink={0}>
+          <Button key={key} variant="primary" label={m.actions.openSession} onPress={() => follow($, () => runLink(run))} />
+        </Box>
+      </Box>
+    )
+
+    /** Les demandes, au-dessus de l'arbre : visibles sans le parcourir. */
+    const attention = () => (
+      <Box key="attention" flexDirection="column" gap="sm" paddingX={2} paddingY={1.2} borderStyle="round" borderColor="warning" backgroundColor={e.surface === 'terminal' ? undefined : AMBER.fill}>
+        <Text weight="semibold" color="warning">{m.attention.title(pending.length)}</Text>
+        {pending.map(({ task: one, run }) => request(one, run, `attention-${one.key}`, titleOf(one)))}
+      </Box>
+    )
 
     const at = (area: Area) => ({ position: 'absolute', left: area.x, top: area.y, width: area.w, height: area.h }) as const
 
@@ -465,13 +499,14 @@ export const register: Register = on => {
           {map.cards.map(one => {
             const status = statusOf(one.task, now)
             const isQuiet = status === 'paused' || status === 'done'
+            const isWaiting = status === 'waiting'
             return (
               <Box {...at(one)}>
                 <Button key={`task-${one.task.key}`} plain label={`${one.title}, ${m.status[status]}, ${one.task.origin === 'cloud' ? m.details.cloud : m.details.local}`} onPress={() => openTask($, one.task, offset)}>
                   <Box
                     key={`card-${one.task.key}`} width={one.w} height={one.h} flexDirection="column" justifyContent="center" paddingX={1.4} paddingY={0}
-                    borderStyle="round" borderColor={TONE[status] ?? 'promptBorder'} backgroundColor="userMessageBackground"
-                    hover={{ borderColor: one.color, backgroundColor: 'userMessageBackgroundHover' }}
+                    borderStyle={isWaiting ? 'bold' : 'round'} borderColor={TONE[status] ?? 'promptBorder'} backgroundColor={isWaiting ? AMBER.fill : 'userMessageBackground'}
+                    hover={isWaiting ? { backgroundColor: AMBER.hover } : { borderColor: one.color, backgroundColor: 'userMessageBackgroundHover' }}
                   >
                     <Box alignItems="center" gap={1}>
                       {icon(one.task.origin, status, one.color)}
@@ -548,6 +583,7 @@ export const register: Register = on => {
       const upcoming = nextRun(one, now)
       const status = statusOf(one, now)
       const home = findNode(everything, folderOf(one, layout))
+      const waiting = pendingRun(one, now)
       const report = reportOf[one.key]
       const runs = report && report.runs.length > 0 ? report.runs : one.runs
       const isLoading = report?.isLoading ?? false
@@ -564,15 +600,20 @@ export const register: Register = on => {
               <Button key="close" label={m.actions.close} onPress={() => change($, { selected: null })} />
             </Box>
             <Text size="title" weight="semibold">{titleOf(one)}</Text>
-            <Text color={TONE[status]} dimColor={TONE[status] === undefined}>{m.status[status]}</Text>
+            {!waiting && <Text color={TONE[status]} dimColor={TONE[status] === undefined}>{m.status[status]}</Text>}
           </Box>
+          {waiting && (
+            <Box flexDirection="column" paddingX={2} paddingY={1.2} borderStyle="round" borderColor="warning" backgroundColor={e.surface === 'terminal' ? undefined : AMBER.fill}>
+              {request(one, waiting, 'answer')}
+            </Box>
+          )}
           <Box gap="md" flexWrap="wrap">
             {fact(m.details.repeats, one.cron ? describeCron(one.cron, m, one.offsetMinutes, offsetNow) : m.cron.once, '')}
             {fact(m.details.lastStart, one.lastRunAt ? relative(one.lastRunAt, now, m) : m.details.none, one.lastRunAt ? dateOf(one.lastRunAt) : '')}
             {fact(m.details.next, upcoming ? relative(upcoming, now, m) : m.details.noNext, upcoming ? dateOf(upcoming) : '')}
           </Box>
           <Box>
-            <Button key="open" variant="primary" label={m.actions.openTask} onPress={() => follow($, () => taskLink(one))} />
+            <Button key="open" variant={waiting ? 'secondary' : 'primary'} label={m.actions.openTask} onPress={() => follow($, () => taskLink(one))} />
           </Box>
           <Box flexDirection="column" gap="sm">
             <Text weight="semibold">{isLoading ? m.details.runsLoading : m.details.runs}</Text>
@@ -681,6 +722,7 @@ export const register: Register = on => {
       const entries: [Status, string][] = [
         ['active', m.legend.active],
         ['planned', m.legend.planned],
+        ...(pending.length > 0 ? [['waiting', m.legend.waiting] as [Status, string]] : []),
         ['running', m.legend.running],
         ['late', m.legend.late],
         ...(showPaused ? [['paused', m.legend.paused] as [Status, string]] : []),
@@ -727,6 +769,7 @@ export const register: Register = on => {
           </Box>
         </Box>
         {state.errors.map(failure => <Text color="error">{failure.source === 'other' ? explain(m, failure.reason) : m.failures[failure.source](explain(m, failure.reason))}</Text>)}
+        {pending.length > 0 && attention()}
         {showSettings && settings()}
         {focused && focused.folder.id !== UNSORTED && palette(focused)}
         {shown.length === 0 && <Text dimColor>{state.isLoading ? m.loadingTasks : focused ? m.folder.empty : m.noTasks}</Text>}

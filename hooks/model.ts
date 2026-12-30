@@ -1,4 +1,4 @@
-import type { Folder, Layout, Task } from '../types'
+import type { Ask, Folder, Layout, Run, Task } from '../types'
 import type { Messages } from './i18n'
 
 export const UNSORTED = 'unsorted'
@@ -7,7 +7,10 @@ const DAY = 86_400_000
 /** Un passage n'est signalé manqué qu'après ce délai. */
 const GRACE = 2 * 60 * MINUTE
 
-export type Status = 'running' | 'late' | 'active' | 'planned' | 'paused' | 'done'
+/** Une demande plus ancienne est laissée de côté. */
+const FORGOTTEN = 7 * DAY
+
+export type Status = 'waiting' | 'running' | 'late' | 'active' | 'planned' | 'paused' | 'done'
 
 type Cron = { minutes: Set<number>; hours: Set<number>; days: Set<number>; months: Set<number>; weekdays: Set<number>; anyDay: boolean; anyWeekday: boolean }
 
@@ -91,7 +94,16 @@ export const nextRun = (task: Task, now: number): number | null => {
   return task.nextRunAt
 }
 
+/** Exécution qui attend la personne, la plus récente d'abord. Un échec ne compte plus dès que la tâche est repartie. */
+export const pendingRun = (task: Task, now: number): (Run & { ask: Ask }) | null => {
+  for (const [index, run] of task.runs.entries()) {
+    if (run.ask && now - run.startedAt < FORGOTTEN && (index === 0 || run.ask.kind !== 'failure')) return { ...run, ask: run.ask }
+  }
+  return null
+}
+
 export const statusOf = (task: Task, now: number): Status => {
+  if (pendingRun(task, now)) return 'waiting'
   if (task.isRunning) return 'running'
   if (!task.isEnabled) return task.cron ? 'paused' : 'done'
   if (!task.cron) return 'planned'

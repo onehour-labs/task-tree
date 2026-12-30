@@ -10,6 +10,7 @@ A panel for the Claude desktop app that shows all your scheduled tasks, local an
 
 - Draws every scheduled task on a map, grouped by folder, with a cloud or computer icon to tell where it runs.
 - Shows when each task runs next, and flags the ones that missed a run.
+- Puts the tasks that wait for you above the tree, with what they ask and a button that opens the right session.
 - Opens a task's details in one click: latest runs with a short summary, instructions, and a button to open the task in the app.
 - Lets you create folders and subfolders, pick their colors, and move tasks between them.
 - Lets you choose the name shown in the center and the language: English, French, Spanish or German. By default it follows the language of the Claude app.
@@ -41,6 +42,7 @@ In the desktop app: click + next to the prompt box, then Plugins, Add marketplac
 
 Type `/task-tree` to open the panel. It never opens by itself, and reads nothing while it is closed.
 
+- "Needs your attention" lists the runs of the last seven days that ended on a question, wait for an approval, or failed. "Open the session" takes you there. A question leaves the list once you answer it or archive its session, and a failure once the task runs again.
 - Click a folder to see it alone, and to change its color.
 - Click a task to see its details, then use "Move to" to put it in a folder.
 - Paused and finished tasks are hidden until you ask for them.
@@ -49,6 +51,7 @@ Type `/task-tree` to open the panel. It never opens by itself, and reads nothing
 
 ### Examples
 
+- **Answer a task that is stuck.** Type `/task-tree`: its question is at the top of the panel, and its card is amber in the tree. Click "Open the session" and reply there.
 - **Find a task that stopped running.** Type `/task-tree` and look for red cards: they missed a run by more than two hours. Click one to see its last start, then "Open the task" to check it in the app.
 - **See what a task did last night.** Click its card: the latest runs are listed with their outcome and a short summary. "View" opens the full session.
 - **Sort tasks by project.** Type a name in "New folder", then open a task and pick that folder in "Move to". To create a subfolder, click the parent folder first.
@@ -64,9 +67,9 @@ It reads these files only while the panel is open:
 | File | Why |
 | - | - |
 | `scheduled-tasks.json` in the Claude app's data folder | The list of your local tasks. |
-| Session files (`local_*.json`) in the same folder | The end of each file tells whether a scheduled task started that session, and the beginning tells when. Only the latest five sessions of each task are then read in full, for their date, outcome and short summary. |
+| Session files (`local_*.json`) in the same folder | The end of each file tells whether a scheduled task started that session, and the beginning tells when. Only the latest five sessions of each task are then read in full, for their date, outcome, short summary, and what they ask you, if anything. |
 | `~/.claude/scheduled-tasks/` | The description of each local task. |
-| The numbered `.json` files in `~/.claude/sessions/` | Which sessions are running now. The key files in that folder are never read. |
+| The numbered `.json` files in `~/.claude/sessions/` | Which sessions are running now, or waiting for you. The key files in that folder are never read. |
 | The first 128 bytes of the app's `config.json` | The language of the app. The rest of the file is never read. |
 | The target of `/etc/localtime` | Your time zone. |
 | `~/.claude/task-tree/layout.json` | The folders saved by version 0.3 and earlier, taken over until your first change. The file itself is never changed. |
@@ -82,7 +85,7 @@ These requests hold a page number or the identifier of a cloud session, and noth
 
 ### What it runs
 
-One program, `/usr/bin/open`, and only when you click "Open the task" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved. For a cloud task, that identifier comes from your Claude account, and it is the only thing from the network that reaches the program.
+One program, `/usr/bin/open`, and only when you click "Open the task", "Open the session" or "View". It gets a single `claude://claude.ai/` link that opens the task or the session in the Claude app. The identifier in the link may hold only letters, digits, dots, hyphens and underscores: anything else is refused. No shell is involved. For a cloud task, that identifier comes from your Claude account, and it is the only thing from the network that reaches the program.
 
 ### What it saves
 
@@ -97,6 +100,7 @@ The `/task-tree` command, and the hook that answers it by opening the panel. The
 ## Limits
 
 - It relies on internal files of the Claude app, which may change with an update.
+- A cloud task needs your attention only when its latest run could not start: the list of cloud tasks does not say whether a run ended on a question.
 - The cloud only gives the latest run of a task. Earlier ones appear as the panel sees them.
 - The Spanish and German translations have not been proofread by native speakers.
 
@@ -110,6 +114,7 @@ The `/task-tree` command, and the hook that answers it by opening the panel. The
 | "Cloud tasks could not be read" | Check that you are online and signed in to Claude, then click "Refresh". The last known tasks stay on screen in the meantime. |
 | A task is marked as missed | Local tasks only run while the Mac is awake and the Claude app is open. For a cloud task, open it in the app to see its status. |
 | A local task does not show as running | Click "Refresh": the panel reads your tasks every five minutes. |
+| An answered question is still listed | Click "Refresh". If you settled it elsewhere, archive its session in the app. |
 | A task is missing | Paused and finished tasks are hidden: use the buttons at the top of the panel. |
 | A folder cannot be removed | Click the folder: "Delete this empty folder" only appears once its tasks and subfolders are gone. |
 

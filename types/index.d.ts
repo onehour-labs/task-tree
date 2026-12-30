@@ -2,6 +2,9 @@ export type Origin = 'local' | 'cloud'
 
 export type RunStatus = 'done' | 'running' | 'blocked' | 'failed' | 'unknown'
 
+/** Ce qu'une exécution attend de la personne : une réponse, une autorisation, ou un regard sur son échec. */
+export type Ask = { kind: 'question' | 'permission' | 'failure'; text: string | null }
+
 /** Une exécution d'une tâche. */
 export type Run = {
   sessionId: string
@@ -11,6 +14,7 @@ export type Run = {
   summary: string | null
   /** Fini sans message : rien à dire (`silent`), ou arrêté par l'erreur donnée dans `summary` (`error`). */
   note?: 'silent' | 'error'
+  ask?: Ask
 }
 
 /** Bilans lus dans le cloud pour une tâche, à l'ouverture de sa fiche. */
